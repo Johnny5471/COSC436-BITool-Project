@@ -1,7 +1,7 @@
 -- Build (or rebuild) the `dw` schema. It drops and recreates the schema, so it
 -- is safe to run again after every change. Run BEFORE 03_load_dw.sql.
 --
--- Run order: 01_schema.sql -> load_staging.py -> 02_staging_backtest.sql ->
+-- Run order: 01_schema.sql -> load_staging.py -> load_companies.py -> 02_staging_backtest.sql ->
 -- copy the three backtest CSVs -> 03_load_dw.sql -> validate.py
 
 DROP SCHEMA IF EXISTS dw CASCADE;
@@ -15,21 +15,28 @@ CREATE TABLE DimDate (
   Quarter       SMALLINT    NOT NULL,                
   Month         SMALLINT    NOT NULL,                
   MonthName     VARCHAR(9)  NOT NULL,
+  MonthStart    DATE        NOT NULL,
   Day           SMALLINT    NOT NULL,
   DayOfWeek     SMALLINT    NOT NULL,                
   DayName       VARCHAR(9)  NOT NULL,
   IsWeekend     BOOLEAN     NOT NULL,
-  IsTradingDay  BOOLEAN     NOT NULL,                
+  IsTradingDay  BOOLEAN     NOT NULL,
+  IsMonthEnd    BOOLEAN     NOT NULL, -- last TRADING day of the month: the calendar month-end is often a weekend with no bars            
   TradingDayNum INT                                  
 );
 
 CREATE TABLE DimInstrument (
   InstrumentKey INT         NOT NULL PRIMARY KEY,
   Symbol        VARCHAR(32) NOT NULL UNIQUE,
-  AssetClass    VARCHAR(64) NOT NULL,                -- 'Equity' for every row (S&P 500 constituents)
+  AssetClass    VARCHAR(64) NOT NULL,                -- 'Equity' for stocks, 'Index' for the S&P 500 benchmark
   FirstDate     DATE,                                
   LastDate      DATE,                                
-  BarCount      INT                                  
+  BarCount      INT,
+  CompanyName   VARCHAR(256) NOT NULL,
+  Sector        VARCHAR(256) NOT NULL,
+  Industry      VARCHAR(256) NOT NULL,
+  Exchange      VARCHAR(128) NOT NULL,
+  Headquarters  VARCHAR(256) NOT NULL                                  
 );
 
 CREATE TABLE DimStrategy (
@@ -37,13 +44,10 @@ CREATE TABLE DimStrategy (
   StrategyName        VARCHAR(128) NOT NULL UNIQUE,
   StrategyType        VARCHAR(64),
   StrategyDescription VARCHAR(512),
-  Parameters          VARCHAR(256)                   -- for example "fast=20, slow=50"
-);
- 
-CREATE TABLE DimTrader (
-  TraderKey   INT          NOT NULL PRIMARY KEY,
-  TraderName  VARCHAR(128) NOT NULL UNIQUE,
-  TraderType  VARCHAR(16)  NOT NULL CHECK (TraderType IN ('System','Human'))
+  Parameters          VARCHAR(256),                   -- for example "fast=20, slow=50"
+  TraderName          VARCHAR(128) NOT NULL,
+  TraderType          VARCHAR(16) NOT NULL CHECK (TraderType IN ('System','Human')),
+  InitialCapital      NUMERIC(18,2) NOT NULL DEFAULT 100000 CHECK (InitialCapital > 0)
 );
 
 CREATE TABLE FactMarketData (
@@ -55,14 +59,15 @@ CREATE TABLE FactMarketData (
   Low           NUMERIC(18,6),
   Close         NUMERIC(18,6) NOT NULL,
   Volume        BIGINT,
-  UNIQUE (InstrumentKey, DateKey)
+  UNIQUE (InstrumentKey, DateKey),
+  AdjClose      NUMERIC(18,6) NOT NULL,
+  DailyReturn   NUMERIC(14,8) -- AdjClose / previous bar's AdjClose - 1; NULL on each instrument's first bar
 );
 
 CREATE TABLE FactTrades (
-  TradeKey      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  TradeKey BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   InstrumentKey INT NOT NULL REFERENCES DimInstrument (InstrumentKey),
   StrategyKey   INT NOT NULL REFERENCES DimStrategy (StrategyKey),
-  TraderKey     INT NOT NULL REFERENCES DimTrader (TraderKey),
   EntryDateKey  INT NOT NULL REFERENCES DimDate (DateKey),
   ExitDateKey   INT NOT NULL REFERENCES DimDate (DateKey),
   Side          VARCHAR(4)    NOT NULL CHECK (Side IN ('BUY','SELL')),
@@ -74,29 +79,10 @@ CREATE TABLE FactTrades (
                   Quantity * (ExitPrice - EntryPrice)
                   * CASE WHEN Side = 'BUY' THEN 1 ELSE -1 END
                 ) STORED,
-  CHECK (ExitDateKey >= EntryDateKey)
-);
-
-CREATE TABLE FactPositions (
-  PositionKey   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  InstrumentKey INT NOT NULL REFERENCES DimInstrument (InstrumentKey),
-  DateKey       INT NOT NULL REFERENCES DimDate (DateKey),
-  StrategyKey   INT NOT NULL REFERENCES DimStrategy (StrategyKey),
-  TraderKey     INT NOT NULL REFERENCES DimTrader (TraderKey),
-  Quantity      NUMERIC(18,4) NOT NULL,
-  MarketValue   NUMERIC(22,6) NOT NULL,
-  UNIQUE (StrategyKey, TraderKey, InstrumentKey, DateKey)
-);
-
-CREATE TABLE FactBacktestResults (
-  BacktestKey   INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  StrategyKey   INT NOT NULL REFERENCES DimStrategy (StrategyKey),
-  StartDateKey  INT NOT NULL REFERENCES DimDate (DateKey),
-  EndDateKey    INT NOT NULL REFERENCES DimDate (DateKey),
-  NumTrades     INT           NOT NULL,
-  WinRate       NUMERIC(7,4),            -- fraction 0-1
-  TotalPnL      NUMERIC(22,6),
-  TotalReturn   NUMERIC(12,6),           -- fraction, For example: 0.12 = +12%
-  MaxDrawdown   NUMERIC(12,6),           -- fraction, reported as a negative number
-  Sharpe        NUMERIC(12,6)
+  CHECK (ExitDateKey >= EntryDateKey),
+  HoldingDays   INT NOT NULL CHECK (HoldingDays >= 0),
+  ReturnPct     NUMERIC(14,8) GENERATED ALWAYS AS (
+                  (ExitPrice - EntryPrice) / EntryPrice
+                  * CASE WHEN Side = 'BUY' THEN 1 ELSE -1 END
+                ) STORED
 );
