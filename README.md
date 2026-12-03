@@ -27,15 +27,16 @@ On Windows run `setup_windows.bat` instead of `./setup.sh`; on macOS/Linux run `
    ```
    Copy `.env.example` to `.env` (`copy .env.example .env` on Windows, `cp .env.example .env` on macOS/Linux).
 
-2. **Get the data.** Download `all_stocks_5yr.csv` from
-   <https://www.kaggle.com/datasets/camnugent/sandp500> and put it in `data/`.
+2. **Get the data.** No Kaggle account needed — the setup script fetches it for you. To do
+   it by hand: `python etl/fetch_dataset.py` (pins the Kaggle version and checks the file
+   fingerprints; ~230 MB in `data/`, CC0). See `docs/dataset.md` for what is in each file.
 
 3. **Set everything up with one command**
    ```
    ./setup.sh
    ```
-   It starts the containers, creates the schema, loads the market data, generates the
-   backtest sample, loads the backtest into the warehouse and validates the result.
+   It starts the containers, creates the schema, fetches and loads the market data, generates
+   the backtest sample, loads the backtest into the warehouse and validates the result.
 
 4. **Start the containers manually** (only needed if `./setup.sh` fails or you want more control)
    ```
@@ -72,10 +73,13 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-**Market data** (real Kaggle S&P 500 daily OHLCV):
+**Market data** (real Kaggle S&P 500 daily OHLCV, 2010-2024 — see `docs/dataset.md`):
 ```bash
-python etl/load_staging.py data/all_stocks_5yr.csv
+python etl/fetch_dataset.py                    # download once (~230 MB, CC0)
+python etl/load_staging.py data/sp500_stocks.csv
 ```
+The loader also accepts the older file (`data/all_stocks_5yr.csv`, 2013-2018): columns are
+matched by name, not by position, so either file works.
 
 **Backtest sample** (simulated trades, strategies and results):
 ```bash

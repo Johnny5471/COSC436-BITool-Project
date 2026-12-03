@@ -14,6 +14,10 @@ Usage (from the repo root, with Docker running):
     python etl/run_etl.py
     python etl/run_etl.py --csv data/all_stocks_5yr.csv --backtest-dir data/backtest
 
+The market-data CSV defaults to data/sp500_stocks.csv (see docs/dataset.md); the
+loader accepts the older data/all_stocks_5yr.csv too, and columns are matched by
+name either way.
+
 The backtest CSVs are not in the repo: generate them first with
 `python etl/make_sample_backtest.py`, which writes data/backtest/{strategies,trades,results}.csv.
 
@@ -99,8 +103,8 @@ def copy_backtest(conn, run_id, step_no, backtest_dir):
 
 def main():
     p = argparse.ArgumentParser(description="Run the full ETL into the trading warehouse.")
-    p.add_argument("--csv", type=Path, default=ROOT / "data" / "all_stocks_5yr.csv",
-                   help="market data CSV (default: data/all_stocks_5yr.csv)")
+    p.add_argument("--csv", type=Path, default=ROOT / "data" / "sp500_stocks.csv",
+                   help="market data CSV (default: data/sp500_stocks.csv)")
     p.add_argument("--backtest-dir", type=Path, default=ROOT / "data" / "backtest",
                    help="folder with strategies.csv, trades.csv, results.csv (default: data/backtest)")
     args = p.parse_args()
