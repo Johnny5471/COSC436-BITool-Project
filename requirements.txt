@@ -1,2 +1,3 @@
 pandas>=2.2
 psycopg2-binary>=2.9
+kagglehub>=0.3      # only for etl/fetch_dataset.py (N1)
