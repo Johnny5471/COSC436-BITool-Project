@@ -23,35 +23,40 @@ echo.
 echo === Starting docker compose ===
 docker compose up -d
 
-REM 3. Create the `dw` schema (DimDate, DimInstrument, DimStrategy, DimTrader, Fact*)
+REM 3. Fetch the raw datasets (not committed: CC0, ~230 MB). No Kaggle account needed.
+echo.
+echo === Fetching the datasets ===
+python etl\fetch_dataset.py
+
+REM 4. Create the `dw` schema (DimDate, DimInstrument, DimStrategy, Fact*)
 echo.
 echo === Creating the warehouse schema ===
 docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/01_schema.sql
 
-REM 4. Load the real market data into staging
+REM 5. Load the real market data into staging
 echo.
 echo === Loading staging market data ===
-python etl/load_staging.py data/all_stocks_5yr.csv
+python etl\load_staging.py data\sp500_stocks.csv
 
-REM 5. Generate the simulated backtest data
+REM 6. Generate the simulated backtest data
 echo.
 echo === Generating backtest sample data ===
-python etl/make_sample_backtest.py
+python etl\make_sample_backtest.py
 
-REM 6. Create the empty backtest staging tables
+REM 7. Create the empty backtest staging tables
 echo.
 echo === Creating backtest staging tables ===
 docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/02_staging_backtest.sql
 
-REM 7. Load the backtest CSVs into staging and then into `dw`
+REM 8. Load the backtest CSVs into staging and then into `dw`
 echo.
 echo === Loading backtest data into the warehouse ===
 docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/03_load_dw.sql
 
-REM 8. Validate everything
+REM 9. Validate everything
 echo.
 echo === Validating the load ===
-python etl/run_etl.py
+python etl\run_etl.py
 
 echo.
 echo Done. The dashboard is at http://localhost:3000
