@@ -13,7 +13,8 @@ CREATE TABLE staging.stg_bt_strategies (
   description   VARCHAR(512),
   parameters    VARCHAR(256),
   trader_name   VARCHAR(128) NOT NULL,
-  trader_type   VARCHAR(16)  NOT NULL
+  trader_type   VARCHAR(16)  NOT NULL,
+  initial_capital NUMERIC(18,2)            -- optional column; 03 uses 100,000 when absent
 );
 
 CREATE TABLE staging.stg_bt_trades (
