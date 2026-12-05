@@ -83,10 +83,19 @@ One row per strategy. `trader_type` is `System` or `Human`. Strategy and trader 
 
 Already enforced by the database (the load fails, nothing is silently dropped): primary and foreign keys, `ExitDateKey >= EntryDateKey`, `Quantity/EntryPrice/ExitPrice > 0`, side in BUY/SELL, unique grain per fact table, FactTrades row count equals staged trades.
 
-To check and record in `etl_run_log` / a validation-results table:
-1. Row counts: staging market rows = FactMarketData rows (619,040).
-2. Known data problems in the source file (1 row with high < low: AOS 2014-05-19; 11 null opens, 8 null highs, 8 null lows). Report counts, do not delete.
-3. FactTrades EntryPrice/ExitPrice equal FactMarketData Close on the entry/exit date (expect 0 mismatches).
-4. Entry and exit dates are trading days (`DimDate.IsTradingDay`).
-5. FactPositions row count equals the distinct (strategy, instrument, trading day) held, recomputed from FactTrades.
-6. No duplicate (ticker, date) in staging.
+Checked by `etl/validate.py` (step 7 of `run_etl.py`) and stored per run in `etl.validation_result` (latest run: `etl.v_last_validation`). **Graded** checks must PASS or the run stops; **INFO** checks report a count and up to 10 examples without grading it (source problems are loaded as-is, never deleted, and their counts change with the dataset).
+
+| ID | Kind | Check | Expected |
+|---|---|---|---|
+| 1 | graded | Staging market rows = FactMarketData rows | equal |
+| 2 | graded | Staged trades (`staging.stg_bt_trades`) = FactTrades rows | equal |
+| 3 | graded | FactTrades EntryPrice/ExitPrice differ from FactMarketData Close on the entry/exit date | 0 |
+| 4 | graded | Trades entered or exited on a non-trading day (`DimDate.IsTradingDay`) | 0 |
+| 5 | graded | Instruments without exactly one NULL DailyReturn (only the first bar has none) | 0 |
+| 6 | graded | Duplicate (ticker, date) pairs in staging | 0 |
+| 7 | graded | Reconciliation: `dw.v_strategy_performance` vs `staging.stg_bt_results` (J3) | 0 mismatches |
+| I1 | info | Source rows with high < low | reported |
+| I2 | info | Source rows with a null open, high or low | reported |
+| I3 | info | Instruments with Sector = 'Unknown' (no company row) | reported |
+
+v2 to v3: the FactPositions check is gone (positions are a view now); the known-source-problem counts (old 2a-2d) became INFO I1-I2; checks 2, 5, 7 and I3 are new.

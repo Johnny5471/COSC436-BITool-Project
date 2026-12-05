@@ -41,14 +41,20 @@ CREATE TABLE IF NOT EXISTS etl.etl_reject (
 CREATE TABLE IF NOT EXISTS etl.validation_result (
     result_id   BIGSERIAL    PRIMARY KEY,
     run_id      INT          NOT NULL,
-    check_id    VARCHAR(8)   NOT NULL,    -- contract check number, e.g. '2b'
+    check_id    VARCHAR(8)   NOT NULL,    -- contract check number, e.g. '2' or 'I1'
     check_name  VARCHAR(128) NOT NULL,
     expected    NUMERIC,
     actual      NUMERIC,
-    status      VARCHAR(8)   NOT NULL CHECK (status IN ('PASS', 'FAIL', 'ERROR')),
+    status      VARCHAR(8)   NOT NULL,    -- PASS / FAIL / ERROR, or INFO (reported, not graded)
     details     TEXT,
     checked_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
+
+-- The status rule is (re)created separately so a database built before INFO
+-- existed is upgraded too: CREATE TABLE IF NOT EXISTS would keep its old rule.
+ALTER TABLE etl.validation_result DROP CONSTRAINT IF EXISTS validation_result_status_check;
+ALTER TABLE etl.validation_result ADD CONSTRAINT validation_result_status_check
+    CHECK (status IN ('PASS', 'FAIL', 'ERROR', 'INFO'));
 
 -- Convenience views for Metabase and quick checks.
 CREATE OR REPLACE VIEW etl.v_last_run AS

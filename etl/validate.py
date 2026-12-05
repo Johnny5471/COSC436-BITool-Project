@@ -1,64 +1,58 @@
 """
-Validation checks from docs/schema_contract.md ("For John").
+Validation checks, schema v3 (docs/schema_contract.md, "For John").
 
-Each check computes an ACTUAL number and compares it with an EXPECTED number
-(a constant, or another query). Every result is stored in etl.validation_result
-with PASS / FAIL / ERROR, so the history of every run is kept.
+Two kinds of check:
+
+- GRADED: computes an ACTUAL number and compares it with an EXPECTED number
+  (a constant, or another query). PASS when they match, FAIL when they don't,
+  ERROR when the query itself fails. Any FAIL or ERROR fails the validate step.
+- INFO: reports a count (and up to 10 examples) without grading it. Used for
+  problems that are in the source data on purpose: they are loaded as-is and
+  reported, never deleted, and their counts change with the dataset.
+
+Every result is stored in etl.validation_result (status PASS / FAIL / ERROR /
+INFO), so the history of every run is kept. Latest run: etl.v_last_validation.
 
 Run on its own (after a load):   python etl/validate.py
-run_etl.py runs it as its last step.
+run_etl.py runs it as step 7.
 """
 import sys
 
 from db import StepLog, connect, ensure_etl_schema, new_run_id
 
-# Expected problems in the real Kaggle file (contract check 2). They are
-# reported, never deleted, so these counts should stay exactly the same.
-KNOWN_HIGH_BELOW_LOW = 1      # AOS 2014-05-19
-KNOWN_NULL_OPENS = 11
-KNOWN_NULL_HIGHS = 8
-KNOWN_NULL_LOWS = 8
-
 STG = "staging.stg_market_ohlcv"
+GRADED, INFO = "graded", "info"
 
-# Trading days each trade holds a non-flat position: entry day up to (not
-# including) the exit day, netting longs (+) and shorts (-). Only days on which the
-# instrument has a price bar count: a position cannot be valued without a price
-# (35 tickers have a few gaps), so 03_load_dw.sql leaves those days out.
-_HELD_DAYS = """
-    SELECT t.StrategyKey, t.TraderKey, t.InstrumentKey, d.DateKey
-    FROM dw.FactTrades t
-    JOIN dw.DimDate d ON d.DateKey >= t.EntryDateKey AND d.DateKey < t.ExitDateKey
-                     AND d.IsTradingDay
-    JOIN dw.FactMarketData m ON m.InstrumentKey = t.InstrumentKey AND m.DateKey = d.DateKey
-    GROUP BY 1, 2, 3, 4
-    HAVING SUM(CASE WHEN t.Side = 'BUY' THEN t.Quantity ELSE -t.Quantity END) <> 0
-"""
+
+def _examples(select_label, from_where, order_by):
+    """'A, B, C ... (and 12 more)' for up to 10 rows matching from_where."""
+    return f"""
+        SELECT string_agg(label, ', ' ORDER BY ord)
+               || CASE WHEN MAX(total) > 10 THEN ' ... (and ' || (MAX(total) - 10) || ' more)' ELSE '' END
+        FROM (SELECT {select_label} AS label, ROW_NUMBER() OVER (ORDER BY {order_by}) AS ord,
+                     COUNT(*) OVER () AS total
+              {from_where}) x
+        WHERE ord <= 10"""
+
+
+_NULL_RETURN_COUNTS = """
+    FROM (SELECT i.Symbol, COUNT(*) FILTER (WHERE f.DailyReturn IS NULL) AS nulls
+          FROM dw.DimInstrument i
+          JOIN dw.FactMarketData f ON f.InstrumentKey = i.InstrumentKey
+          GROUP BY i.Symbol) n
+    WHERE nulls <> 1"""
 
 CHECKS = [
-    {"id": "1", "name": "Staging market rows = FactMarketData rows",
+    # ---- graded -------------------------------------------------------------
+    {"id": "1", "kind": GRADED, "name": "Staging market rows = FactMarketData rows",
      "expected": f"SELECT COUNT(*) FROM {STG}",
      "actual": "SELECT COUNT(*) FROM dw.FactMarketData"},
 
-    {"id": "2a", "name": "Source rows with high < low (known: AOS 2014-05-19)",
-     "expected": KNOWN_HIGH_BELOW_LOW,
-     "actual": f"SELECT COUNT(*) FROM {STG} WHERE high_price < low_price",
-     "details": f"SELECT string_agg(ticker || ' ' || trade_date, ', ' ORDER BY ticker, trade_date) "
-                f"FROM {STG} WHERE high_price < low_price"},
+    {"id": "2", "kind": GRADED, "name": "Staged trades = FactTrades rows",
+     "expected": "SELECT COUNT(*) FROM staging.stg_bt_trades",
+     "actual": "SELECT COUNT(*) FROM dw.FactTrades"},
 
-    {"id": "2b", "name": "Source rows with null open",
-     "expected": KNOWN_NULL_OPENS,
-     "actual": f"SELECT COUNT(*) FROM {STG} WHERE open_price IS NULL"},
-
-    {"id": "2c", "name": "Source rows with null high",
-     "expected": KNOWN_NULL_HIGHS,
-     "actual": f"SELECT COUNT(*) FROM {STG} WHERE high_price IS NULL"},
-
-    {"id": "2d", "name": "Source rows with null low",
-     "expected": KNOWN_NULL_LOWS,
-     "actual": f"SELECT COUNT(*) FROM {STG} WHERE low_price IS NULL"},
-
-    {"id": "3", "name": "Trades whose entry or exit price differs from that day's Close",
+    {"id": "3", "kind": GRADED, "name": "Trades whose entry or exit price differs from that day's Close",
      "expected": 0,
      "actual": """
         SELECT COUNT(*) FROM dw.FactTrades t
@@ -67,7 +61,7 @@ CHECKS = [
         WHERE me.Close IS DISTINCT FROM t.EntryPrice OR mx.Close IS DISTINCT FROM t.ExitPrice""",
      "context": "SELECT COUNT(*) || ' trades checked' FROM dw.FactTrades"},
 
-    {"id": "4", "name": "Trades entered or exited on a non-trading day",
+    {"id": "4", "kind": GRADED, "name": "Trades entered or exited on a non-trading day",
      "expected": 0,
      "actual": """
         SELECT COUNT(*) FROM dw.FactTrades t
@@ -76,22 +70,60 @@ CHECKS = [
         WHERE NOT de.IsTradingDay OR NOT dx.IsTradingDay""",
      "context": "SELECT COUNT(*) || ' trades checked' FROM dw.FactTrades"},
 
-    {"id": "5", "name": "FactPositions rows = held days recomputed from FactTrades",
-     "expected": f"SELECT COUNT(*) FROM ({_HELD_DAYS}) h",
-     "actual": "SELECT COUNT(*) FROM dw.FactPositions"},
+    # DailyReturn = AdjClose / previous bar's AdjClose - 1, so only each
+    # instrument's first bar has no previous bar. Any other count means the
+    # LAG was partitioned or ordered wrongly, or a bar has no AdjClose.
+    {"id": "5", "kind": GRADED, "name": "Instruments without exactly one NULL DailyReturn",
+     "expected": 0,
+     "actual": f"SELECT COUNT(*) {_NULL_RETURN_COUNTS}",
+     "details": _examples("Symbol || ' (' || nulls || ' NULLs)'", _NULL_RETURN_COUNTS, "Symbol"),
+     "context": "SELECT COUNT(*) || ' instruments checked' FROM dw.DimInstrument"},
 
-    {"id": "6", "name": "Duplicate (ticker, date) pairs in staging",
+    {"id": "6", "kind": GRADED, "name": "Duplicate (ticker, date) pairs in staging",
      "expected": 0,
      "actual": f"SELECT COUNT(*) FROM (SELECT 1 FROM {STG} "
                f"GROUP BY ticker, trade_date HAVING COUNT(*) > 1) d"},
+
+    # ---- info: reported, not graded -----------------------------------------
+    {"id": "I1", "kind": INFO, "name": "Source rows with high < low (loaded as-is)",
+     "actual": f"SELECT COUNT(*) FROM {STG} WHERE high_price < low_price",
+     "details": _examples("ticker || ' ' || trade_date",
+                          f"FROM {STG} WHERE high_price < low_price", "ticker, trade_date")},
+
+    {"id": "I2", "kind": INFO, "name": "Source rows with a null open, high or low (loaded as-is)",
+     "actual": f"SELECT COUNT(*) FROM {STG} "
+               f"WHERE open_price IS NULL OR high_price IS NULL OR low_price IS NULL",
+     "details": f"SELECT 'open ' || COUNT(*) FILTER (WHERE open_price IS NULL) "
+                f"|| ', high ' || COUNT(*) FILTER (WHERE high_price IS NULL) "
+                f"|| ', low ' || COUNT(*) FILTER (WHERE low_price IS NULL) FROM {STG}"},
+
+    {"id": "I3", "kind": INFO, "name": "Instruments with Sector = 'Unknown' (no company row)",
+     "actual": "SELECT COUNT(*) FROM dw.DimInstrument WHERE Sector = 'Unknown'",
+     "details": _examples("Symbol", "FROM dw.DimInstrument WHERE Sector = 'Unknown'", "Symbol")},
 ]
 
 
 def _value(cur, sql_or_number):
-    if isinstance(sql_or_number, (int, float)):
+    if sql_or_number is None or isinstance(sql_or_number, (int, float)):
         return sql_or_number
     cur.execute(sql_or_number)
     return cur.fetchone()[0]
+
+
+def _run_one(cur, chk):
+    """Returns (expected, actual, status, details) for one check."""
+    actual = _value(cur, chk["actual"])
+    if chk["kind"] == INFO:
+        details = _value(cur, chk.get("details")) if actual else None
+        return None, actual, "INFO", details
+    expected = _value(cur, chk["expected"])
+    status = "PASS" if actual == expected else "FAIL"
+    details = None
+    if chk.get("details") and actual:
+        details = _value(cur, chk["details"])
+    elif chk.get("context"):
+        details = _value(cur, chk["context"])
+    return expected, actual, status, details
 
 
 def run_checks(conn, run_id):
@@ -101,14 +133,7 @@ def run_checks(conn, run_id):
         for chk in CHECKS:
             cur.execute("SAVEPOINT chk")      # one failing query must not stop the others
             try:
-                expected = _value(cur, chk["expected"])
-                actual = _value(cur, chk["actual"])
-                details = None
-                if chk.get("details") and actual:
-                    details = _value(cur, chk["details"])
-                elif chk.get("context"):
-                    details = _value(cur, chk["context"])
-                status = "PASS" if actual == expected else "FAIL"
+                expected, actual, status, details = _run_one(cur, chk)
                 cur.execute("RELEASE SAVEPOINT chk")
             except Exception as e:
                 cur.execute("ROLLBACK TO SAVEPOINT chk")
@@ -119,32 +144,43 @@ def run_checks(conn, run_id):
                 "(run_id, check_id, check_name, expected, actual, status, details) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (run_id, chk["id"], chk["name"], expected, actual, status, details))
-            results.append({"id": chk["id"], "name": chk["name"], "expected": expected,
-                            "actual": actual, "status": status, "details": details})
+            results.append({"id": chk["id"], "kind": chk["kind"], "name": chk["name"],
+                            "expected": expected, "actual": actual,
+                            "status": status, "details": details})
     conn.commit()
     return results
 
 
 def print_results(results):
     for r in results:
-        exp = "-" if r["expected"] is None else f"{r['expected']:,}"
         act = "-" if r["actual"] is None else f"{r['actual']:,}"
-        print(f"  [{r['status']:5}] {r['id']:>2}  {r['name']}  (expected {exp}, actual {act})")
-        if r["details"] and (r["status"] != "PASS" or r["id"] == "2a"):
+        if r["status"] == "INFO":
+            print(f"  [INFO ] {r['id']:>2}  {r['name']}  (count {act})")
+        else:
+            exp = "-" if r["expected"] is None else f"{r['expected']:,}"
+            print(f"  [{r['status']:5}] {r['id']:>2}  {r['name']}  (expected {exp}, actual {act})")
+        if r["details"] and r["status"] != "PASS":
             print(f"           {r['details']}")
 
 
+def summary(results):
+    graded = [r for r in results if r["kind"] == GRADED]
+    bad = [r["id"] for r in graded if r["status"] != "PASS"]
+    n_info = sum(1 for r in results if r["kind"] == INFO)
+    message = (f"{len(graded) - len(bad)} of {len(graded)} graded checks passed; {n_info} info"
+               + (f"; not passed: {', '.join(bad)}" if bad else ""))
+    return bad, message
+
+
 def run(conn, run_id, step_no):
-    """Run the checks as one logged step. Returns True if every check passed."""
+    """Run the checks as one logged step. Returns True if every graded check passed."""
     log = StepLog(conn, run_id, step_no, "validate")
     try:
         results = run_checks(conn, run_id)
     except Exception as e:
         log.failed(str(e))
         raise
-    bad = [r["id"] for r in results if r["status"] != "PASS"]
-    message = (f"{len(results) - len(bad)} of {len(results)} checks passed"
-               + (f"; not passed: {', '.join(bad)}" if bad else ""))
+    bad, message = summary(results)
     if bad:
         log.finish("FAILED", message=message)
     else:
