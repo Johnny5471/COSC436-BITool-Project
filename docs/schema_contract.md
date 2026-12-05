@@ -93,7 +93,7 @@ Checked by `etl/validate.py` (step 7 of `run_etl.py`) and stored per run in `etl
 | 4 | graded | Trades entered or exited on a non-trading day (`DimDate.IsTradingDay`) | 0 |
 | 5 | graded | Instruments without exactly one NULL DailyReturn (only the first bar has none) | 0 |
 | 6 | graded | Duplicate (ticker, date) pairs in staging | 0 |
-| 7 | graded | Reconciliation: `dw.v_strategy_performance` vs `staging.stg_bt_results` (J3) | 0 mismatches |
+| 7 | graded | Reconciliation: `dw.v_strategy_performance` vs `staging.stg_bt_results` (results.csv), per strategy: num_trades exact, total_pnl within 0.01, win_rate / total_return / max_drawdown / sharpe within 0.0001; a strategy missing from either side also counts | 0 mismatches |
 | I1 | info | Source rows with high < low | reported |
 | I2 | info | Source rows with a null open, high or low | reported |
 | I3 | info | Instruments with Sector = 'Unknown' (no company row) | reported |
