@@ -19,7 +19,8 @@ CREATE INDEX IF NOT EXISTS ix_ft_exit_date      ON FactTrades (ExitDateKey);
 CREATE INDEX IF NOT EXISTS ix_ft_entry_date     ON FactTrades (EntryDateKey);
 CREATE INDEX IF NOT EXISTS ix_ft_strategy_exit  ON FactTrades (StrategyKey, ExitDateKey);
 CREATE INDEX IF NOT EXISTS ix_ft_instrument     ON FactTrades (InstrumentKey);
-CREATE INDEX IF NOT EXISTS ix_fp_date           ON FactPositions (DateKey);
+-- Schema v3 has no FactPositions table (positions are dw.mv_daily_positions,
+-- built with its own unique index in 03_load_dw.sql), so its index is gone.
 
 -- Aggregate: monthly realised P&L per strategy ---------------------------
 -- A trade's P&L is booked on its exit date.

@@ -66,9 +66,21 @@ def connect():
             f"Details: {e}")
 
 
+def read_sql_file(path):
+    """Read a .sql file, dropping psql-only lines.
+
+    Lines such as `\\set ON_ERROR_STOP on` or `\\timing` are commands for the psql
+    client, not SQL, so the database rejects them. They are removed here so the
+    same file works both with `psql -f` and from Python.
+    """
+    text = Path(path).read_text(encoding="utf-8-sig")       # -sig: tolerate a BOM
+    return "\n".join(line for line in text.splitlines()
+                     if not line.lstrip().startswith("\\"))
+
+
 def run_sql_file(cur, path):
     """Run a whole .sql file (several statements) in the current transaction."""
-    cur.execute(Path(path).read_text(encoding="utf-8"))
+    cur.execute(read_sql_file(path))
 
 
 def ensure_etl_schema(conn):

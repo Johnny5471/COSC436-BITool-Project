@@ -98,10 +98,14 @@ docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 
 docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/03_load_dw.sql
 ```
 
-**Validate**:
+**Or run the whole ETL in one command** (8 logged steps: schema_dw, load_staging,
+load_companies, staging_backtest, copy_backtest, load_dw, validate, tune):
 ```bash
 python etl/run_etl.py
+python etl/run_etl.py --csv data/sp500_stocks.csv --companies data/sp500_companies.csv
 ```
+Each step is logged; check the last run with `SELECT * FROM etl.v_last_run;` (8 rows, all
+`SUCCESS`). Without a company file every ticker gets sector `Unknown`.
 
 ## Connecting from your own tools (DBeaver, VS Code SQLTools, psql)
 

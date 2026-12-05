@@ -1,29 +1,29 @@
 """
-Run the whole warehouse load in the contract's order, logging every step to
-etl.etl_run_log:
+Run the whole warehouse load in 8 logged steps. Every step writes a row to
+etl.etl_run_log (rows read / loaded / rejected, status, message):
 
-  1. schema_dw          sql/01_schema.sql            (drops and recreates schema dw)
-  2. load_staging       etl/load_staging.py          (CSV -> staging.stg_market_ohlcv)
-  3. staging_backtest   sql/02_staging_backtest.sql  (recreates staging.stg_bt_*)
-  4. copy_backtest      strategies.csv, trades.csv, results.csv -> staging.stg_bt_*
-  5. load_dw            sql/03_load_dw.sql           (staging -> dw; also builds
-     DimInstrument, DimDate and FactMarketData from the real staging data)
-  6. validate           etl/validate.py              (stored in etl.validation_result)
+  1. schema_dw          sql/01_schema.sql            drops and recreates schema dw
+  2. load_staging       etl/load_staging.py          price CSV -> staging.stg_market_ohlcv
+  3. load_companies     etl/load_companies.py        company CSV -> staging.stg_company
+  4. staging_backtest   sql/02_staging_backtest.sql  recreates staging.stg_bt_*
+  5. copy_backtest      strategies.csv, trades.csv, results.csv -> staging.stg_bt_*
+  6. load_dw            sql/03_load_dw.sql           staging -> dw (dimensions, facts, views)
+  7. validate           etl/validate.py              checks stored in etl.validation_result
+  8. tune               sql/04_indexes_aggregates.sql indexes and the mv_monthly_pnl aggregate
 
 Usage (from the repo root, with Docker running):
     python etl/run_etl.py
-    python etl/run_etl.py --csv data/all_stocks_5yr.csv --backtest-dir data/backtest
+    python etl/run_etl.py --csv data/sp500_stocks.csv --companies data/sp500_companies.csv
+    python etl/run_etl.py --backtest-dir data/backtest
 
-The market-data CSV defaults to data/sp500_stocks.csv (see docs/dataset.md); the
-loader accepts the older data/all_stocks_5yr.csv too, and columns are matched by
-name either way.
+Defaults: data/sp500_stocks.csv, data/sp500_companies.csv (skipped if the file is
+not there: every ticker then gets sector 'Unknown'), and data/backtest/. Generate
+the backtest CSVs first with `python etl/make_sample_backtest.py`.
 
-The backtest CSVs are not in the repo: generate them first with
-`python etl/make_sample_backtest.py`, which writes data/backtest/{strategies,trades,results}.csv.
-
-The pipeline stops at the first failed step; that step is logged as FAILED with
-the error. Exit code: 0 if every step and check passed, 1 otherwise.
-History:  SELECT * FROM etl.v_last_run;   SELECT * FROM etl.v_last_validation;
+The run stops at the first failed step, which is logged as FAILED with the error;
+a validation check that does not pass also stops the run before tuning.
+Exit code: 0 if all 8 steps succeeded, 1 otherwise.
+Results:  SELECT * FROM etl.v_last_run;   SELECT * FROM etl.v_last_validation;
 """
 import argparse
 import csv
@@ -34,6 +34,8 @@ from pathlib import Path
 import load_staging
 import validate
 from db import ROOT, SQL_DIR, StepLog, connect, ensure_etl_schema, new_run_id, run_sql_file
+
+TOTAL_STEPS = 8
 
 BACKTEST_FILES = [  # (file, staging table, columns allowed by the contract)
     ("strategies.csv", "staging.stg_bt_strategies",
@@ -46,13 +48,38 @@ BACKTEST_FILES = [  # (file, staging table, columns allowed by the contract)
       "total_pnl", "total_return", "max_drawdown", "sharpe"]),
 ]
 
+# Used only until etl/load_companies.py (Dan, N3) is in the repo: an empty table
+# with the schema v3 column names, so 03_load_dw.sql's LEFT JOIN still works and
+# every ticker becomes 'Unknown'.
+EMPTY_STG_COMPANY = """
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE TABLE IF NOT EXISTS staging.stg_company (
+    symbol        VARCHAR(32) PRIMARY KEY,
+    company_name  VARCHAR(256),
+    sector        VARCHAR(256),
+    industry      VARCHAR(256),
+    exchange      VARCHAR(128),
+    headquarters  VARCHAR(256),
+    asset_class   VARCHAR(64)
+);
+TRUNCATE staging.stg_company;
+"""
+
 
 class StepFailed(Exception):
     pass
 
 
+def announce(step_no, name):
+    print(f"{step_no}/{TOTAL_STEPS} {name} ...")
+
+
 def sql_step(conn, run_id, step_no, name, sql_file, before=None):
-    """Run one .sql file as a logged step. Returns the rows of its last SELECT, if any."""
+    """Run one .sql file as a logged step. Returns the rows of its last SELECT, if any.
+
+    psql-only lines (\\set, \\timing, ...) are stripped first, see db.read_sql_file.
+    """
+    announce(step_no, name)
     log = StepLog(conn, run_id, step_no, name)
     try:
         with conn.cursor() as cur:
@@ -68,8 +95,56 @@ def sql_step(conn, run_id, step_no, name, sql_file, before=None):
     return rows
 
 
+def load_staging_step(conn, run_id, step_no, csv_path):
+    announce(step_no, "load_staging")
+    try:
+        read, loaded, rejected = load_staging.run(conn, csv_path, run_id, step_no=step_no)
+    except Exception as e:                                   # the step logged itself as FAILED
+        raise StepFailed(f"load_staging failed: {e}") from e
+    print(f"    read {read:,}, loaded {loaded:,}, rejected {rejected:,}")
+
+
+def load_companies_step(conn, run_id, step_no, csv_path, explicit):
+    """Step 3. Uses etl/load_companies.py when it exists; until then (or when no
+    company file is given) leaves an empty staging.stg_company."""
+    announce(step_no, "load_companies")
+    try:
+        import load_companies
+    except ModuleNotFoundError:
+        load_companies = None
+
+    if load_companies is not None:
+        try:
+            read, loaded, rejected = load_companies.run(conn, csv_path, run_id, step_no=step_no)
+        except Exception as e:                               # the step logged itself as FAILED
+            raise StepFailed(f"load_companies failed: {e}") from e
+        print(f"    read {read:,}, loaded {loaded:,}, rejected {rejected:,}")
+        return
+
+    # Fallback: no loader yet. An explicitly requested file that cannot be loaded
+    # is an error; otherwise carry on with an empty table.
+    log = StepLog(conn, run_id, step_no, "load_companies")
+    if explicit:
+        msg = "etl/load_companies.py is not in the repo yet, so --companies cannot be loaded"
+        log.failed(msg)
+        raise StepFailed(f"load_companies failed: {msg}")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(EMPTY_STG_COMPANY)
+        conn.commit()
+    except Exception as e:
+        log.failed(str(e).strip())
+        raise StepFailed(f"load_companies failed: {e}".strip()) from e
+    note = ("no company loader yet: empty staging.stg_company, every ticker gets sector 'Unknown'"
+            if csv_path is None else
+            f"no company loader yet: {csv_path.name} not loaded, every ticker gets sector 'Unknown'")
+    log.success(0, 0, 0, note)
+    print(f"    {note}")
+
+
 def copy_backtest(conn, run_id, step_no, backtest_dir):
-    """COPY Dan's three CSVs into the staging tables created by 02."""
+    """Step 5. COPY the three backtest CSVs into the staging tables created by 02."""
+    announce(step_no, "copy_backtest")
     log = StepLog(conn, run_id, step_no, "copy_backtest")
     total_read = total_loaded = 0
     parts = []
@@ -77,7 +152,7 @@ def copy_backtest(conn, run_id, step_no, backtest_dir):
         for file_name, table, allowed in BACKTEST_FILES:
             path = backtest_dir / file_name
             if not path.exists():
-                raise FileNotFoundError(f"missing {path}")
+                raise FileNotFoundError(f"missing {path} (run etl/make_sample_backtest.py first)")
             text = path.read_text(encoding="utf-8-sig")          # tolerate an Excel BOM
             rows = list(csv.reader(io.StringIO(text)))
             header = [h.strip() for h in rows[0]] if rows else []
@@ -92,22 +167,41 @@ def copy_backtest(conn, run_id, step_no, backtest_dir):
                 n_loaded = cur.rowcount
             total_read += n_read
             total_loaded += n_loaded
-            parts.append(f"{file_name}={n_loaded}")
+            parts.append(f"{file_name}={n_loaded:,}")
         conn.commit()
     except Exception as e:
         log.failed(str(e).strip(), total_read, None, None)
         raise StepFailed(f"copy_backtest failed: {e}".strip()) from e
     log.success(total_read, total_loaded, total_read - total_loaded, ", ".join(parts))
-    return parts
+    print("    " + ", ".join(parts))
+
+
+def validate_step(conn, run_id, step_no):
+    """Step 7. validate.run logs the step itself and prints every check."""
+    announce(step_no, "validate")
+    try:
+        ok = validate.run(conn, run_id, step_no=step_no)
+    except Exception as e:
+        raise StepFailed(f"validate failed: {e}") from e
+    if not ok:
+        raise StepFailed("validation did not pass (see the checks above); tuning skipped")
+
+
+def default_if_exists(path):
+    return path if path.exists() else None
 
 
 def main():
-    p = argparse.ArgumentParser(description="Run the full ETL into the trading warehouse.")
+    p = argparse.ArgumentParser(description="Run the full ETL into the trading warehouse (8 logged steps).")
     p.add_argument("--csv", type=Path, default=ROOT / "data" / "sp500_stocks.csv",
                    help="market data CSV (default: data/sp500_stocks.csv)")
+    p.add_argument("--companies", type=Path, default=None,
+                   help="company CSV for sector/industry, e.g. data/sp500_companies.csv "
+                        "(default: that file if it exists; otherwise every ticker is 'Unknown')")
     p.add_argument("--backtest-dir", type=Path, default=ROOT / "data" / "backtest",
                    help="folder with strategies.csv, trades.csv, results.csv (default: data/backtest)")
     args = p.parse_args()
+    companies = args.companies or default_if_exists(ROOT / "data" / "sp500_companies.csv")
 
     conn = connect()
     ensure_etl_schema(conn)
@@ -115,37 +209,25 @@ def main():
     print(f"ETL run {run_id}")
     ok = False
     try:
-        print("1/6 schema_dw ...")
         sql_step(conn, run_id, 1, "schema_dw", SQL_DIR / "01_schema.sql")
-
-        print("2/6 load_staging ...")
-        try:
-            read, loaded, rejected = load_staging.run(conn, args.csv, run_id, step_no=2)
-        except Exception as e:
-            raise StepFailed(f"load_staging failed: {e}") from e
-        print(f"    read {read:,}, loaded {loaded:,}, rejected {rejected:,}")
-
-        print("3/6 staging_backtest ...")
-        sql_step(conn, run_id, 3, "staging_backtest", SQL_DIR / "02_staging_backtest.sql")
-
-        print("4/6 copy_backtest ...")
-        print("    " + ", ".join(copy_backtest(conn, run_id, 4, args.backtest_dir)))
-
-        print("5/6 load_dw ...")
+        load_staging_step(conn, run_id, 2, args.csv)
+        load_companies_step(conn, run_id, 3, companies, explicit=args.companies is not None)
+        sql_step(conn, run_id, 4, "staging_backtest", SQL_DIR / "02_staging_backtest.sql")
+        copy_backtest(conn, run_id, 5, args.backtest_dir)
         # 03 refers to dw tables without the "dw." prefix, so set the path first.
-        counts = sql_step(conn, run_id, 5, "load_dw", SQL_DIR / "03_load_dw.sql",
+        counts = sql_step(conn, run_id, 6, "load_dw", SQL_DIR / "03_load_dw.sql",
                           before="SET search_path TO dw, public")
         for table, n in counts:
-            print(f"    {table:<20} {n:>10,}")
-
-        print("6/6 validate ...")
-        ok = validate.run(conn, run_id, step_no=6)
+            print(f"    {table:<22} {n:>12,}")
+        validate_step(conn, run_id, 7)
+        sql_step(conn, run_id, 8, "tune", SQL_DIR / "04_indexes_aggregates.sql")
+        ok = True
     except StepFailed as e:
         print(f"\nSTOPPED: {e}")
     finally:
         conn.close()
 
-    print(f"\nRun {run_id} {'PASSED' if ok else 'DID NOT PASS'}. "
+    print(f"\nRun {run_id} {'PASSED: all 8 steps succeeded' if ok else 'DID NOT PASS'}. "
           "Details: SELECT * FROM etl.v_last_run;  SELECT * FROM etl.v_last_validation;")
     sys.exit(0 if ok else 1)
 
