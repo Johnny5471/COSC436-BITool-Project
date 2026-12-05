@@ -13,6 +13,10 @@ Two kinds of check:
 Every result is stored in etl.validation_result (status PASS / FAIL / ERROR /
 INFO), so the history of every run is kept. Latest run: etl.v_last_validation.
 
+Check 7 (reconciliation) compares the warehouse's dw.v_strategy_performance with
+the backtest's own results.csv: trade count exact, money within 0.01, ratios
+within 0.0001.
+
 Run on its own (after a load):   python etl/validate.py
 run_etl.py runs it as step 7.
 """
@@ -41,6 +45,42 @@ _NULL_RETURN_COUNTS = """
           JOIN dw.FactMarketData f ON f.InstrumentKey = i.InstrumentKey
           GROUP BY i.Symbol) n
     WHERE nulls <> 1"""
+
+# Check 7, reconciliation: does the warehouse reproduce the backtest's own summary?
+# dw.v_strategy_performance is computed by the warehouse from FactTrades;
+# staging.stg_bt_results is the backtest's results.csv, loaded untouched. Every
+# (strategy, metric) pair that disagrees beyond its tolerance is one mismatch, and
+# a strategy missing from either side is one mismatch too.
+TOL_MONEY = 0.01        # total_pnl, in dollars
+TOL_RATIO = 0.0001      # win_rate, total_return, max_drawdown, sharpe (fractions)
+
+_RECON_MISMATCHES = f"""
+    WITH v AS (SELECT StrategyName AS s, NumTrades::numeric AS nt, WinRate::numeric AS wr,
+                      TotalPnL::numeric AS pnl, TotalReturn::numeric AS tr,
+                      MaxDrawdown::numeric AS dd, Sharpe::numeric AS sh
+               FROM dw.v_strategy_performance),
+         r AS (SELECT strategy_name AS s, num_trades::numeric AS nt, win_rate::numeric AS wr,
+                      total_pnl::numeric AS pnl, total_return::numeric AS tr,
+                      max_drawdown::numeric AS dd, sharpe::numeric AS sh
+               FROM staging.stg_bt_results),
+         pairs AS (
+            SELECT v.s, m.metric, m.view_val, m.csv_val, m.tol
+            FROM v JOIN r ON r.s = v.s
+            CROSS JOIN LATERAL (VALUES
+                ('num_trades',   v.nt,  r.nt,  0::numeric),
+                ('total_pnl',    v.pnl, r.pnl, {TOL_MONEY}),
+                ('win_rate',     v.wr,  r.wr,  {TOL_RATIO}),
+                ('total_return', v.tr,  r.tr,  {TOL_RATIO}),
+                ('max_drawdown', v.dd,  r.dd,  {TOL_RATIO}),
+                ('sharpe',       v.sh,  r.sh,  {TOL_RATIO})) AS m(metric, view_val, csv_val, tol))
+    SELECT s, metric, view_val, csv_val FROM pairs
+    WHERE (view_val IS NULL) <> (csv_val IS NULL) OR ABS(view_val - csv_val) > tol
+    UNION ALL
+    SELECT COALESCE(v.s, r.s),
+           CASE WHEN v.s IS NULL THEN 'missing from the view' ELSE 'missing from results.csv' END,
+           NULL, NULL
+    FROM v FULL JOIN r ON r.s = v.s
+    WHERE v.s IS NULL OR r.s IS NULL"""
 
 CHECKS = [
     # ---- graded -------------------------------------------------------------
@@ -83,6 +123,20 @@ CHECKS = [
      "expected": 0,
      "actual": f"SELECT COUNT(*) FROM (SELECT 1 FROM {STG} "
                f"GROUP BY ticker, trade_date HAVING COUNT(*) > 1) d"},
+
+    {"id": "7", "kind": GRADED,
+     "name": "Reconciliation: v_strategy_performance vs results.csv (mismatches)",
+     "expected": 0,
+     "actual": f"SELECT COUNT(*) FROM ({_RECON_MISMATCHES}) mm",
+     "details": _examples(
+         "s || ' ' || metric || CASE WHEN metric LIKE 'missing%' THEN '' ELSE "
+         "': view ' || COALESCE(ROUND(view_val, 6)::text, 'NULL') "
+         "|| ' vs csv ' || COALESCE(ROUND(csv_val, 6)::text, 'NULL') END",
+         f"FROM ({_RECON_MISMATCHES}) mm", "s, metric"),
+     "context": "SELECT COUNT(*) || ' strategies x 6 metrics compared (trades exact, "
+                f"money within {TOL_MONEY}, ratios within {TOL_RATIO})' "
+                "FROM dw.v_strategy_performance v JOIN staging.stg_bt_results r "
+                "ON r.strategy_name = v.StrategyName"},
 
     # ---- info: reported, not graded -----------------------------------------
     {"id": "I1", "kind": INFO, "name": "Source rows with high < low (loaded as-is)",
