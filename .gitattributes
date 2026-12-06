@@ -1,0 +1,5 @@
+# Line endings that must not depend on each machine's git settings (J4):
+# cmd.exe can mis-handle labels (goto :fail) in .bat files with LF endings,
+# and bash cannot run a .sh file with CRLF endings.
+*.bat text eol=crlf
+*.sh  text eol=lf

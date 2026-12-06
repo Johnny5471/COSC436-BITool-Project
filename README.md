@@ -25,7 +25,8 @@ On Windows run `setup_windows.bat` instead of `./setup.sh`; on macOS/Linux run `
    git clone https://github.com/UtterEvergreen1/COSC436-BITool-Project.git
    cd COSC436-BITool-Project
    ```
-   Copy `.env.example` to `.env` (`copy .env.example .env` on Windows, `cp .env.example .env` on macOS/Linux).
+   The setup script copies `.env.example` to `.env` if you don't have one yet. To do it by hand:
+   `copy .env.example .env` on Windows, `cp .env.example .env` on macOS/Linux.
 
 2. **Get the data.** No Kaggle account needed — the setup script fetches it for you. To do
    it by hand: `python etl/fetch_dataset.py` (pins the Kaggle version and checks the file
@@ -35,8 +36,11 @@ On Windows run `setup_windows.bat` instead of `./setup.sh`; on macOS/Linux run `
    ```
    ./setup.sh
    ```
-   It starts the containers, creates the schema, fetches and loads the market data, generates
-   the backtest sample, loads the backtest into the warehouse and validates the result.
+   Docker Desktop must be running. In order, it creates `.env`, sets up the Python
+   environment, starts the containers, waits for Postgres, fetches the data, runs the backtest
+   (every ticker, no trade limit) and then runs the whole ETL (`etl/run_etl.py`, 8 logged
+   steps ending in validation). It stops at the first step that fails, and it is safe to
+   run again. When it finishes, `SELECT * FROM etl.v_last_run;` shows 8 rows, all `SUCCESS`.
 
 4. **Start the containers manually** (only needed if `./setup.sh` fails or you want more control)
    ```
@@ -83,8 +87,8 @@ matched by name, not by position, so either file works.
 
 **Backtest sample** (simulated trades, strategies and results):
 ```bash
-python etl/make_sample_backtest.py             # 8 trades per strategy, 24 total
-python etl/make_sample_backtest.py --max-trades 20  # smaller sample
+python etl/make_sample_backtest.py --all-tickers --max-trades 0   # what setup runs: every ticker, no limit
+python etl/make_sample_backtest.py                                 # quick sample for testing
 ```
 
 **Warehouse schema** (creates schema `dw`; safe to re-run, it drops and recreates `dw`):

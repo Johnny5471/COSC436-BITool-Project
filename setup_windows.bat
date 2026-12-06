@@ -1,62 +1,102 @@
 @echo off
-REM Set up the whole project on Windows: containers, the `dw` schema, the staging
-REM tables, the simulated backtest data, and finally the loaded warehouse.
+REM One-command setup on Windows: from a fresh clone to a loaded, validated
+REM warehouse with Metabase running.
 REM
-REM Usage: setup_windows.bat
+REM Usage: setup_windows.bat   (from a terminal, or double-click it)
 REM
-REM This script does not modify any existing ETL/SQL script. It just runs them in the
-REM right order, with the right arguments.
+REM Order (J4):
+REM   1. .env           copy .env.example to .env if there is none yet
+REM   2. venv           Python environment + requirements
+REM   3. compose up     Postgres + Metabase containers
+REM   4. wait           until Postgres accepts connections (etl\wait_for_db.py)
+REM   5. fetch data     Kaggle files into data\ (skipped if already there)
+REM   6. backtest       data\backtest\*.csv for every ticker, no trade limit
+REM   7. run_etl.py     the 8 logged steps: schema, staging, companies, backtest
+REM                     staging + copy, load dw, validate, tune
+REM
+REM The backtest must exist before run_etl.py: step 5 of the ETL copies its CSVs
+REM into staging, and step 6 (03_load_dw.sql) loads them into the warehouse.
+REM Every step is checked: the script stops at the first one that fails.
+REM Safe to re-run: the ETL drops and rebuilds schema dw every time.
 
-setlocal enabledelayedexpansion
+setlocal
+cd /d "%~dp0"
 
-REM 1. Set up the Python environment (venv + dependencies)
+REM 1. Configuration
 echo.
-echo === Setting up the Python environment ===
-if not exist .venv (
-    python -m venv .venv
+echo === 1/7 Configuration ===
+if not exist .env (
+    copy .env.example .env >nul
+    if errorlevel 1 goto :fail
+    echo Created .env from .env.example
+) else (
+    echo .env already exists, keeping it
 )
-call .venv\Scripts\activate
-pip install -q -r requirements.txt
 
-REM 2. Bring the containers up (postgres + metabase)
+REM 2. Python environment
 echo.
-echo === Starting docker compose ===
+echo === 2/7 Python environment ===
+where python >nul 2>&1
+if errorlevel 1 (
+    echo Python is not installed or not on PATH.
+    goto :fail
+)
+if not exist .venv\Scripts\activate.bat (
+    python -m venv .venv
+    if errorlevel 1 goto :fail
+)
+call .venv\Scripts\activate.bat
+if errorlevel 1 goto :fail
+python -m pip install -q -r requirements.txt
+if errorlevel 1 goto :fail
+
+REM 3. Containers
+echo.
+echo === 3/7 Starting the containers (Postgres + Metabase) ===
+docker info >nul 2>&1
+if errorlevel 1 (
+    echo Docker is not running. Start Docker Desktop and run setup_windows.bat again.
+    goto :fail
+)
 docker compose up -d
+if errorlevel 1 goto :fail
 
-REM 3. Fetch the raw datasets (not committed: CC0, ~230 MB). No Kaggle account needed.
+REM 4. Wait for Postgres
 echo.
-echo === Fetching the datasets ===
+echo === 4/7 Waiting for Postgres ===
+python etl\wait_for_db.py --timeout 180
+if errorlevel 1 goto :fail
+
+REM 5. Data
+echo.
+echo === 5/7 Fetching the dataset ===
 python etl\fetch_dataset.py
+if errorlevel 1 goto :fail
 
-REM 4. Create the `dw` schema (DimDate, DimInstrument, DimStrategy, Fact*)
+REM 6. Backtest
 echo.
-echo === Creating the warehouse schema ===
-docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/01_schema.sql
+echo === 6/7 Running the backtest (all tickers, no trade limit) ===
+python etl\make_sample_backtest.py --all-tickers --max-trades 0
+if errorlevel 1 goto :fail
 
-REM 5. Load the real market data into staging
+REM 7. ETL
 echo.
-echo === Loading staging market data ===
-python etl\load_staging.py data\sp500_stocks.csv
-
-REM 6. Generate the simulated backtest data
-echo.
-echo === Generating backtest sample data ===
-python etl\make_sample_backtest.py
-
-REM 7. Create the empty backtest staging tables
-echo.
-echo === Creating backtest staging tables ===
-docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/02_staging_backtest.sql
-
-REM 8. Load the backtest CSVs into staging and then into `dw`
-echo.
-echo === Loading backtest data into the warehouse ===
-docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/03_load_dw.sql
-
-REM 9. Validate everything
-echo.
-echo === Validating the load ===
+echo === 7/7 Running the ETL (8 logged steps) ===
 python etl\run_etl.py
+if errorlevel 1 goto :fail
 
 echo.
-echo Done. The dashboard is at http://localhost:3000
+echo Done. Warehouse loaded and validated.
+echo   Run log:     SELECT * FROM etl.v_last_run;
+echo   Validation:  SELECT * FROM etl.v_last_validation;
+echo   Metabase:    http://localhost:3000
+echo.
+pause
+exit /b 0
+
+:fail
+echo.
+echo SETUP FAILED: the step above did not finish. Fix it and run setup_windows.bat again.
+echo.
+pause
+exit /b 1
