@@ -224,7 +224,24 @@ def load_message(source_name, info):
     return "; ".join(parts)
 
 
-def empty_table(conn, run_id, step_no, message):
+def ensure_benchmark_company(conn):
+    """Insert ^GSPC into staging.stg_company as an Index (task N6).
+
+    Called by load_companies AFTER the company file has been loaded, because
+    that load truncates the table. Doing it here (rather than in load_staging)
+    is what makes the benchmark's AssetClass 'Index' survive a full pipeline
+    run regardless of step order.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO staging.stg_company
+                (symbol, company_name, sector, industry, exchange, headquarters, asset_class)
+            VALUES ('^GSPC', 'S&P 500 Index', 'Index', 'Index', 'Index', 'Index', 'Index')
+            ON CONFLICT (symbol) DO UPDATE SET company_name = EXCLUDED.company_name,
+                sector = 'Index', industry = 'Index', asset_class = 'Index'""")
+
+
+def empty_table(conn, run_id, step_no, message, benchmark=False):
     """No company file: keep the pipeline working with an empty table, so every
     instrument falls back to 'Unknown' and check I3 reports the gap."""
     log = StepLog(conn, run_id, step_no, "load_companies")
@@ -232,6 +249,8 @@ def empty_table(conn, run_id, step_no, message):
         with conn.cursor() as cur:
             cur.execute(CREATE_TABLE)
             cur.execute("TRUNCATE staging.stg_company")
+        if benchmark:
+            ensure_benchmark_company(conn)
         conn.commit()
     except Exception as e:
         log.failed(str(e))
@@ -240,11 +259,15 @@ def empty_table(conn, run_id, step_no, message):
     return 0, 0, 0
 
 
-def run(conn, csv_path, run_id, step_no=1):
-    """Extract, transform and load the company CSV as one logged step."""
+def run(conn, csv_path, run_id, step_no=1, benchmark=False):
+    """Extract, transform and load the company CSV as one logged step.
+
+    benchmark=True also writes the ^GSPC row as AssetClass/Sector 'Index' after
+    the company file is in place."""
     if csv_path is None:
         return empty_table(conn, run_id, step_no,
-                           "no company file: empty staging.stg_company, every ticker gets sector 'Unknown'")
+                           "no company file: empty staging.stg_company, every ticker gets sector 'Unknown'",
+                           benchmark=benchmark)
     path = Path(csv_path)
     if not path.exists():
         return empty_table(conn, run_id, step_no,
@@ -258,6 +281,9 @@ def run(conn, csv_path, run_id, step_no=1):
         clean, rejects, info = transform(raw)
         rejected = len(rejects)
         loaded = load(conn, clean, rejects, run_id, path.name)
+        if benchmark:
+            ensure_benchmark_company(conn)
+            loaded += 1
         conn.commit()
     except Exception as e:
         log.failed(str(e), rows_read, None, rejected)
