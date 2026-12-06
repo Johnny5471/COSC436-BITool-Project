@@ -17,6 +17,10 @@ Check 7 (reconciliation) compares the warehouse's dw.v_strategy_performance with
 the backtest's own results.csv: trade count exact, money within 0.01, ratios
 within 0.0001.
 
+Checks 8 and 9 run only in an incremental run (run_etl.py --incremental, J6):
+the market rows after the load = the rows before + the staged bars after the
+watermark, and no (instrument, date) pair is in FactMarketData twice.
+
 Run on its own (after a load):   python etl/validate.py
 run_etl.py runs it as step 7.
 """
@@ -157,6 +161,32 @@ CHECKS = [
 ]
 
 
+def incremental_checks(run_id):
+    """Checks 8 and 9, for an incremental run. They read the run's row in
+    etl.load_watermark (rows and watermark before the load), which run_etl.py
+    writes when the run starts."""
+    run_id = int(run_id)                 # only ever an integer in the SQL below
+    wm = f"(SELECT * FROM etl.load_watermark WHERE run_id = {run_id})"
+    new_bars = (f"(SELECT COUNT(*) FROM {STG} s, {wm} w "
+                "WHERE to_char(s.trade_date, 'YYYYMMDD')::int > w.watermark_before)")
+    return [
+        {"id": "8", "kind": GRADED,
+         "name": "Incremental: FactMarketData rows = rows before + new staged bars",
+         "expected": f"SELECT w.rows_before + {new_bars} FROM {wm} w",
+         "actual": "SELECT COUNT(*) FROM dw.FactMarketData",
+         "context": f"SELECT 'watermark ' || w.watermark_before || ' -> ' "
+                    f"|| (SELECT MAX(DateKey) FROM dw.FactMarketData) || ': ' "
+                    f"|| to_char(w.rows_before, 'FM999,999,999') || ' rows before + ' "
+                    f"|| to_char({new_bars}, 'FM999,999,999') || ' new' FROM {wm} w"},
+
+        {"id": "9", "kind": GRADED,
+         "name": "Incremental: duplicate (instrument, date) rows in FactMarketData",
+         "expected": 0,
+         "actual": "SELECT COUNT(*) FROM (SELECT 1 FROM dw.FactMarketData "
+                   "GROUP BY InstrumentKey, DateKey HAVING COUNT(*) > 1) d"},
+    ]
+
+
 def _value(cur, sql_or_number):
     if sql_or_number is None or isinstance(sql_or_number, (int, float)):
         return sql_or_number
@@ -180,11 +210,11 @@ def _run_one(cur, chk):
     return expected, actual, status, details
 
 
-def run_checks(conn, run_id):
+def run_checks(conn, run_id, extra_checks=()):
     """Run every check, store the results, and return them as a list of dicts."""
     results = []
     with conn.cursor() as cur:
-        for chk in CHECKS:
+        for chk in [*CHECKS, *extra_checks]:
             cur.execute("SAVEPOINT chk")      # one failing query must not stop the others
             try:
                 expected, actual, status, details = _run_one(cur, chk)
@@ -226,11 +256,12 @@ def summary(results):
     return bad, message
 
 
-def run(conn, run_id, step_no):
-    """Run the checks as one logged step. Returns True if every graded check passed."""
+def run(conn, run_id, step_no, incremental=False):
+    """Run the checks as one logged step. Returns True if every graded check passed.
+    incremental=True adds checks 8 and 9 (see incremental_checks)."""
     log = StepLog(conn, run_id, step_no, "validate")
     try:
-        results = run_checks(conn, run_id)
+        results = run_checks(conn, run_id, incremental_checks(run_id) if incremental else ())
     except Exception as e:
         log.failed(str(e))
         raise

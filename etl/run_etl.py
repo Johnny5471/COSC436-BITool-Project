@@ -11,10 +11,23 @@ etl.etl_run_log (rows read / loaded / rejected, status, message):
   7. validate           etl/validate.py              checks stored in etl.validation_result
   8. tune               sql/04_indexes_aggregates.sql indexes and the mv_monthly_pnl aggregate
 
+Incremental mode (J6), `--incremental`: loads only the market data after the
+watermark (MAX(DateKey) in dw.FactMarketData) into the existing warehouse. Steps
+2-5, 7 and 8 are the same; two steps change:
+
+  1. watermark          reads the watermark; fails if there is no full load yet
+  6. load_incremental   sql/05_incremental.sql       new days, new tickers, the bars
+                        after the watermark; trades reloaded in full; views refreshed
+
+Validation adds checks 8 and 9 (rows after = rows before + new bars; no
+duplicates). Every run, full or incremental, gets a row in etl.load_watermark
+with its mode and the watermark and row count before and after.
+
 Usage (from the repo root, with Docker running):
     python etl/run_etl.py
     python etl/run_etl.py --csv data/sp500_stocks.csv --companies data/sp500_companies.csv
     python etl/run_etl.py --backtest-dir data/backtest
+    python etl/run_etl.py --incremental
 
 Defaults: data/sp500_stocks.csv, data/sp500_companies.csv (skipped if the file is
 not there: every ticker then gets sector 'Unknown'), and data/backtest/. Generate
@@ -176,15 +189,85 @@ def copy_backtest(conn, run_id, step_no, backtest_dir):
     print("    " + ", ".join(parts))
 
 
-def validate_step(conn, run_id, step_no):
+def validate_step(conn, run_id, step_no, incremental=False):
     """Step 7. validate.run logs the step itself and prints every check."""
     announce(step_no, "validate")
     try:
-        ok = validate.run(conn, run_id, step_no=step_no)
+        ok = validate.run(conn, run_id, step_no=step_no, incremental=incremental)
     except Exception as e:
         raise StepFailed(f"validate failed: {e}") from e
     if not ok:
         raise StepFailed("validation did not pass (see the checks above); tuning skipped")
+
+
+def market_state(conn):
+    """(watermark DateKey, FactMarketData rows), or (None, 0) if dw is empty or absent."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('dw.factmarketdata') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            conn.commit()
+            return None, 0
+        cur.execute("SELECT MAX(DateKey), COUNT(*) FROM dw.FactMarketData")
+        watermark, rows = cur.fetchone()
+    conn.commit()
+    return watermark, rows
+
+
+def record_watermark_start(conn, run_id, mode, watermark, rows):
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO etl.load_watermark (run_id, mode, watermark_before, rows_before) "
+                    "VALUES (%s, %s, %s, %s)", (run_id, mode, watermark, rows))
+    conn.commit()
+
+
+def record_watermark_end(conn, run_id, new_rows):
+    watermark, rows = market_state(conn)
+    with conn.cursor() as cur:
+        cur.execute("UPDATE etl.load_watermark SET watermark_after = %s, rows_after = %s, "
+                    "new_rows = %s, recorded_at = now() WHERE run_id = %s",
+                    (watermark, rows, new_rows, run_id))
+    conn.commit()
+    return watermark, rows
+
+
+def watermark_step(conn, run_id, step_no, watermark, rows):
+    """Step 1 of an incremental run: there must be a warehouse to add to."""
+    announce(step_no, "watermark")
+    log = StepLog(conn, run_id, step_no, "watermark")
+    if watermark is None:
+        msg = ("the warehouse is empty, so there is nothing to add to: "
+               "run a full load first (python etl/run_etl.py)")
+        log.failed(msg)
+        raise StepFailed(msg)
+    msg = f"watermark {watermark}: {rows:,} FactMarketData rows already loaded"
+    log.success(message=msg)
+    print(f"    {msg}")
+
+
+def load_incremental_step(conn, run_id, step_no):
+    """Step 6 of an incremental run: sql/05_incremental.sql, logged with the number
+    of new market rows (read = staged bars after the watermark)."""
+    announce(step_no, "load_incremental")
+    sql_file = SQL_DIR / "05_incremental.sql"
+    log = StepLog(conn, run_id, step_no, "load_incremental")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET search_path TO dw, public")
+            run_sql_file(cur, sql_file)
+            stats = dict(cur.fetchall())
+        conn.commit()
+    except Exception as e:
+        log.failed(f"{sql_file.name}: {e}".strip())
+        raise StepFailed(f"{sql_file.name} failed: {e}".strip()) from e
+    read, new = stats["staged_bars_after_watermark"], stats["new_market_rows"]
+    msg = (f"watermark {stats['watermark_before']} -> {stats['watermark_after']}: "
+           f"{new:,} new market rows ({stats['new_trading_days']} trading days, "
+           f"{stats['new_instruments']} new tickers); trades reloaded: {stats['FactTrades']:,}")
+    log.success(read, new, read - new, msg)
+    print(f"    {msg}")
+    print(f"    FactMarketData {stats['rows_before']:,} -> {stats['rows_after']:,}; "
+          f"mv_daily_positions {stats['mv_daily_positions']:,}")
+    return new
 
 
 def default_if_exists(path):
@@ -192,7 +275,7 @@ def default_if_exists(path):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Run the full ETL into the trading warehouse (8 logged steps).")
+    p = argparse.ArgumentParser(description="Run the ETL into the trading warehouse (8 logged steps).")
     p.add_argument("--csv", type=Path, default=ROOT / "data" / "sp500_stocks.csv",
                    help="market data CSV (default: data/sp500_stocks.csv)")
     p.add_argument("--companies", type=Path, default=None,
@@ -200,26 +283,40 @@ def main():
                         "(default: that file if it exists; otherwise every ticker is 'Unknown')")
     p.add_argument("--backtest-dir", type=Path, default=ROOT / "data" / "backtest",
                    help="folder with strategies.csv, trades.csv, results.csv (default: data/backtest)")
+    p.add_argument("--incremental", action="store_true",
+                   help="add only the market data after the watermark to the existing "
+                        "warehouse (sql/05_incremental.sql) instead of rebuilding it")
     args = p.parse_args()
+    mode = "incremental" if args.incremental else "full"
     companies = args.companies or default_if_exists(ROOT / "data" / "sp500_companies.csv")
 
     conn = connect()
     ensure_etl_schema(conn)
     run_id = new_run_id(conn)
-    print(f"ETL run {run_id}")
+    print(f"ETL run {run_id} ({mode} load)")
+    watermark, rows_before = market_state(conn)
+    record_watermark_start(conn, run_id, mode, watermark, rows_before)
     ok = False
     try:
-        sql_step(conn, run_id, 1, "schema_dw", SQL_DIR / "01_schema.sql")
+        if args.incremental:
+            watermark_step(conn, run_id, 1, watermark, rows_before)
+        else:
+            sql_step(conn, run_id, 1, "schema_dw", SQL_DIR / "01_schema.sql")
         load_staging_step(conn, run_id, 2, args.csv)
         load_companies_step(conn, run_id, 3, companies, explicit=args.companies is not None)
         sql_step(conn, run_id, 4, "staging_backtest", SQL_DIR / "02_staging_backtest.sql")
         copy_backtest(conn, run_id, 5, args.backtest_dir)
-        # 03 refers to dw tables without the "dw." prefix, so set the path first.
-        counts = sql_step(conn, run_id, 6, "load_dw", SQL_DIR / "03_load_dw.sql",
-                          before="SET search_path TO dw, public")
-        for table, n in counts:
-            print(f"    {table:<22} {n:>12,}")
-        validate_step(conn, run_id, 7)
+        if args.incremental:
+            new_rows = load_incremental_step(conn, run_id, 6)
+        else:
+            # 03 refers to dw tables without the "dw." prefix, so set the path first.
+            counts = sql_step(conn, run_id, 6, "load_dw", SQL_DIR / "03_load_dw.sql",
+                              before="SET search_path TO dw, public")
+            for table, n in counts:
+                print(f"    {table:<22} {n:>12,}")
+            new_rows = dict(counts).get("FactMarketData")
+        record_watermark_end(conn, run_id, new_rows)
+        validate_step(conn, run_id, 7, incremental=args.incremental)
         sql_step(conn, run_id, 8, "tune", SQL_DIR / "04_indexes_aggregates.sql")
         ok = True
     except StepFailed as e:
@@ -227,7 +324,7 @@ def main():
     finally:
         conn.close()
 
-    print(f"\nRun {run_id} {'PASSED: all 8 steps succeeded' if ok else 'DID NOT PASS'}. "
+    print(f"\nRun {run_id} ({mode}) {'PASSED: all 8 steps succeeded' if ok else 'DID NOT PASS'}. "
           "Details: SELECT * FROM etl.v_last_run;  SELECT * FROM etl.v_last_validation;")
     sys.exit(0 if ok else 1)
 

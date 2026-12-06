@@ -98,6 +98,30 @@ docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 
 docker compose exec warehouse psql -U dw_admin -d trading_dw -v ON_ERROR_STOP=1 -f /sql/03_load_dw.sql
 ```
 
+**Incremental load** (only the days after the last loaded one; needs one full load first,
+see `run_etl.py` just below):
+```bash
+python etl/run_etl.py --incremental
+```
+Step 1 reads the watermark (the last `DateKey` in `FactMarketData`) and step 6 runs
+`sql/05_incremental.sql` instead of `03`: it adds only the new days and tickers, reloads the
+trades in full and refreshes the materialized views. Validation adds checks 8 and 9 (rows after
+= rows before + new bars, no duplicates). Each run's mode and watermark are in
+`etl.load_watermark`.
+
+Demo: cut the last 5 trading days off the price file, do a full load of the cut file, then load
+the whole file incrementally. The backtest reruns before each load, because trades reload in full
+and must only use days that are in the warehouse.
+```bash
+python etl/make_cut_file.py --days 5                                   # -> data/sp500_stocks_cut5.csv
+python etl/make_sample_backtest.py --csv data/sp500_stocks_cut5.csv --all-tickers --max-trades 0
+python etl/run_etl.py --csv data/sp500_stocks_cut5.csv                 # full load, 5 days short
+python etl/make_sample_backtest.py --all-tickers --max-trades 0        # backtest on the whole file
+python etl/run_etl.py --incremental                                    # loads only the 5 new days
+```
+The `load_incremental` step shows only the new rows (about 5 days x 500 tickers). Compare the
+two run times with `SELECT run_id, step, finished_at - started_at FROM etl.etl_run_log ORDER BY log_id DESC;`.
+
 **Or run the whole ETL in one command** (8 logged steps: schema_dw, load_staging,
 load_companies, staging_backtest, copy_backtest, load_dw, validate, tune):
 ```bash

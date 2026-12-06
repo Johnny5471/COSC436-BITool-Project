@@ -56,6 +56,22 @@ ALTER TABLE etl.validation_result DROP CONSTRAINT IF EXISTS validation_result_st
 ALTER TABLE etl.validation_result ADD CONSTRAINT validation_result_status_check
     CHECK (status IN ('PASS', 'FAIL', 'ERROR', 'INFO'));
 
+-- One row per run (J6): how the run loaded the market data, and the watermark
+-- (MAX(DateKey) in dw.FactMarketData) before and after it. A full run rebuilds
+-- everything; an incremental run (run_etl.py --incremental) inserts only the bars
+-- after watermark_before. The row is written when the run starts, so even a run
+-- that fails early shows its mode; the "after" columns are filled after the load.
+CREATE TABLE IF NOT EXISTS etl.load_watermark (
+    run_id            INT          PRIMARY KEY,
+    mode              VARCHAR(12)  NOT NULL CHECK (mode IN ('full', 'incremental')),
+    watermark_before  INT,                    -- DateKey, NULL if the warehouse was empty
+    rows_before       BIGINT,                 -- FactMarketData rows when the run started
+    watermark_after   INT,
+    rows_after        BIGINT,
+    new_rows          BIGINT,                 -- rows the run added (full: every row)
+    recorded_at       TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
 -- Convenience views for Metabase and quick checks.
 CREATE OR REPLACE VIEW etl.v_last_run AS
 SELECT * FROM etl.etl_run_log
