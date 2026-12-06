@@ -293,12 +293,17 @@ def run(conn, csv_path, run_id, step_no=1, benchmark=False):
 
 
 def main():
+    import argparse
+    p = argparse.ArgumentParser(description="Load company reference data into staging.stg_company.")
+    p.add_argument("csv", nargs="?", default="data/sp500_companies.csv")
+    p.add_argument("--benchmark", action="store_true",
+                   help="also insert ^GSPC as an Index company row (task N6)")
+    args = p.parse_args()
     conn = connect()
     try:
         ensure_etl_schema(conn)
         run_id = new_run_id(conn)
-        csv_path = sys.argv[1] if len(sys.argv) > 1 else "data/sp500_companies.csv"
-        rows_read, loaded, rejected = run(conn, csv_path, run_id)
+        rows_read, loaded, rejected = run(conn, args.csv, run_id, benchmark=args.benchmark)
     finally:
         conn.close()
     print(f"Read {rows_read:,} rows, loaded {loaded:,}, rejected {rejected:,}.")

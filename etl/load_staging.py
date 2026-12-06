@@ -312,13 +312,17 @@ def run(conn, csv_path, run_id, step_no=1, benchmark_csv=None):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: python etl/load_staging.py data/sp500_stocks.csv")
+    import argparse
+    p = argparse.ArgumentParser(description="Load a daily-price CSV into staging.stg_market_ohlcv.")
+    p.add_argument("csv", type=Path, help="e.g. data/sp500_stocks.csv")
+    p.add_argument("--benchmark", type=Path, default=None,
+                   help="S&P 500 index CSV, e.g. data/sp500_index.csv, appended as ^GSPC")
+    args = p.parse_args()
     conn = connect()
     try:
         ensure_etl_schema(conn)
         run_id = new_run_id(conn)
-        rows_read, loaded, rejected = run(conn, sys.argv[1], run_id)
+        rows_read, loaded, rejected = run(conn, args.csv, run_id, benchmark_csv=args.benchmark)
         with conn.cursor() as cur:
             cur.execute("SELECT message FROM etl.etl_run_log "
                         "WHERE run_id = %s ORDER BY log_id DESC LIMIT 1", (run_id,))
