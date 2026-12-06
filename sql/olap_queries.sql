@@ -61,15 +61,43 @@ JOIN DimStrategy s ON s.StrategyKey = t.StrategyKey
 GROUP BY s.StrategyName, d.Year
 ORDER BY s.StrategyName, d.Year;
 
--- name: q6_exposure | Slice (dashboard query) | Net exposure per strategy at each month-end (largest fact table, FactPositions)
+-- name: q6_exposure | Slice (dashboard query) | Net exposure per strategy at each month-end, from the derived positions view
 WITH month_end AS (
   SELECT Year, Month, MAX(DateKey) AS DateKey
   FROM DimDate WHERE IsTradingDay
   GROUP BY Year, Month
 )
 SELECT s.StrategyName, me.Year, me.Month, ROUND(SUM(p.MarketValue), 2) AS net_exposure
-FROM FactPositions p
+FROM mv_daily_positions p
 JOIN month_end me  ON me.DateKey    = p.DateKey
 JOIN DimStrategy s ON s.StrategyKey = p.StrategyKey
 GROUP BY s.StrategyName, me.Year, me.Month
 ORDER BY s.StrategyName, me.Year, me.Month;
+
+-- name: q7_sector_rollup | Roll-up | P&L rolled up the instrument hierarchy: sector > industry (+ sector total, + grand total)
+SELECT i.Sector, i.Industry,
+       COUNT(*) AS trades, ROUND(SUM(t.ProfitLoss), 2) AS pnl
+FROM FactTrades t
+JOIN DimInstrument i ON i.InstrumentKey = t.InstrumentKey
+WHERE i.AssetClass = 'Equity'          -- keep the benchmark out of sector P&L
+GROUP BY ROLLUP (i.Sector, i.Industry)
+ORDER BY i.Sector NULLS LAST, i.Industry NULLS LAST;
+
+-- name: q8_sector_drilldown | Drill-down | One sector (Technology) down to its industries and the instruments inside them
+SELECT i.Sector, i.Industry, i.Symbol,
+       COUNT(*) AS trades, ROUND(SUM(t.ProfitLoss), 2) AS pnl
+FROM FactTrades t
+JOIN DimInstrument i ON i.InstrumentKey = t.InstrumentKey
+WHERE i.Sector = 'Technology'
+GROUP BY i.Sector, i.Industry, i.Symbol
+ORDER BY i.Industry, pnl DESC;
+
+-- name: q9_sector_year_cube | Cube | P&L over every combination of sector and year: sector totals, year totals, grand total
+SELECT i.Sector, d.Year,
+       COUNT(*) AS trades, ROUND(SUM(t.ProfitLoss), 2) AS pnl
+FROM FactTrades t
+JOIN DimInstrument i ON i.InstrumentKey = t.InstrumentKey
+JOIN DimDate d       ON d.DateKey       = t.ExitDateKey
+WHERE i.AssetClass = 'Equity'
+GROUP BY CUBE (i.Sector, d.Year)
+ORDER BY i.Sector NULLS LAST, d.Year NULLS LAST;
