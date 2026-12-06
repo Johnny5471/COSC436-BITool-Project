@@ -107,6 +107,13 @@ python etl/run_etl.py --csv data/sp500_stocks.csv --companies data/sp500_compani
 Each step is logged; check the last run with `SELECT * FROM etl.v_last_run;` (8 rows, all
 `SUCCESS`). Without a company file every ticker gets sector `Unknown`.
 
+**Export the evidence of a run** for the report and the slides (run log, validation checks,
+rejects) as Markdown and CSV in `docs/etl_evidence/`:
+```bash
+python etl/export_evidence.py              # the last run
+python etl/export_evidence.py --run 42     # a specific run
+```
+
 ## Connecting from your own tools (DBeaver, VS Code SQLTools, psql)
 
 | Field | Value |
