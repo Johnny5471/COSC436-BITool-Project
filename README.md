@@ -81,10 +81,18 @@ python etl/load_staging.py data/sp500_stocks.csv
 The loader also accepts the older file (`data/all_stocks_5yr.csv`, 2013-2018): columns are
 matched by name, not by position, so either file works.
 
-**Backtest sample** (simulated trades, strategies and results):
+**Backtest** (simulated trades, strategies and results — the source of `FactTrades`):
 ```bash
-python etl/make_sample_backtest.py             # 8 trades per strategy, 24 total
-python etl/make_sample_backtest.py --max-trades 20  # smaller sample
+python etl/make_sample_backtest.py --max-trades 0 --all-tickers   # full run, what setup.sh uses
+python etl/make_sample_backtest.py                                # quick check: 8 trades per strategy
+```
+Positions are sized against capital: each entry buys 5% of the strategy's $100,000, and at most
+20 positions are open at once, so exposure at cost never exceeds capital. See
+`data/backtest/README.md` for the rules and the measured results.
+
+**Company reference data** (sector, industry, exchange, headquarters) and the S&P 500 benchmark:
+```bash
+python etl/load_companies.py data/sp500_companies.csv --benchmark
 ```
 
 **Warehouse schema** (creates schema `dw`; safe to re-run, it drops and recreates `dw`):
@@ -130,7 +138,7 @@ docker-compose.yml   Postgres + Metabase
 .env.example         config template (copy to .env)
 setup.sh             one-command setup (containers, schema, load, validation)
 setup_windows.bat    same setup on Windows
-etl/                 load_staging.py, make_sample_backtest.py, run_etl.py, validate.py
+etl/                 load_staging.py, load_companies.py, make_sample_backtest.py, run_etl.py, validate.py
 sql/                 warehouse DDL and load (staging -> dw)
 metabase/            dashboard queries and screenshots
 docs/                diagrams and reports
