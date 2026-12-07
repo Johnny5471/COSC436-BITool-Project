@@ -95,8 +95,10 @@ def main():
     cur.execute("SET search_path TO dw, public")
     cur.execute("SELECT version()")
     version = cur.fetchone()[0].split(",")[0]
+    # Positions are a derived layer in schema v3 (mv_daily_positions), not a
+    # stored fact table. Report its row count alongside the two facts.
     counts = {}
-    for t in ["FactMarketData", "FactTrades", "FactPositions"]:
+    for t in ["FactMarketData", "FactTrades", "mv_daily_positions"]:
         cur.execute(f"SELECT COUNT(*) FROM {t}")
         counts[t] = cur.fetchone()[0]
     if counts["FactTrades"] == 0:
@@ -128,7 +130,7 @@ def main():
 
     lines = [
         f"Measured on {version}; FactMarketData {counts['FactMarketData']:,} rows, "
-        f"FactTrades {counts['FactTrades']:,}, FactPositions {counts['FactPositions']:,}. "
+        f"FactTrades {counts['FactTrades']:,}, mv_daily_positions {counts['mv_daily_positions']:,}. "
         f"Median Execution Time of {RUNS} runs after one warm-up run (EXPLAIN ANALYZE).",
         "",
         "| Query | Operation | Before (ms) | After (ms) | Speed-up | Scans before | Scans after |",

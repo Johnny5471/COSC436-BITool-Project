@@ -108,7 +108,57 @@ def _map_columns(columns):
     return lookup
 
 
-# 1. Extract: read every value as text so validation sees exactly what the file had.
+BENCHMARK_TICKER = "^GSPC"
+BENCHMARK_ALIASES = ("sp500", "gspc", "sandp500", "sp500index", "index", "close")
+
+
+def _benchmark_frame(path):
+    """sp500_index.csv as staging rows for ^GSPC (task N6).
+
+    The file has just Date and S&P500: index points, not OHLCV bars. The value
+    is stored as Close (and as AdjClose, since an index has no dividends or
+    splits to adjust for); the other price fields stay NULL, because an index
+    has no open, high, low or volume of its own.
+    """
+    raw = pd.read_csv(path, dtype=str, keep_default_na=False)
+    lookup = {}
+    for c in raw.columns:
+        if _norm(c) in ("date", "tradedate"):
+            lookup[c] = "trade_date"
+        elif _norm(c) in BENCHMARK_ALIASES:
+            lookup[c] = "close_price"
+    if list(lookup.values()) != ["trade_date", "close_price"] and set(lookup.values()) != {"trade_date", "close_price"}:
+        raise ValueError(f"{path}: expected a date column and an index-value column "
+                         f"(S&P500 / close). Columns found: {', '.join(str(c) for c in raw.columns)}")
+    df = raw.rename(columns=lookup)
+    df = df[["trade_date", "close_price"]].copy()
+    df["ticker"] = BENCHMARK_TICKER
+    for c in ["open_price", "high_price", "low_price", "volume"]:
+        df[c] = ""
+    df["adj_close"] = df["close_price"]
+    df.insert(0, "source_line", raw.index + 2)
+    return df[COLUMNS]
+
+
+def append_benchmark(conn, run_id, csv_path):
+    """Insert ^GSPC into staging.stg_market_ohlcv and its row into
+    staging.stg_company (AssetClass/Sector 'Index').
+
+    Called after the price load, in the same transaction, so staging stays the
+    single source of truth and check 1 (staging rows = FactMarketData rows)
+    keeps working with the benchmark included.
+    """
+    if csv_path is None:
+        return 0
+    path = Path(csv_path)
+    if not path.exists():
+        raise FileNotFoundError(f"benchmark file not found: {path}")
+    frame = _benchmark_frame(path)
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM staging.stg_market_ohlcv WHERE ticker = %s", (BENCHMARK_TICKER,))
+        loaded = _copy(cur, frame, "staging.stg_market_ohlcv", COLUMNS)
+    return loaded
+
 def extract(path):
     raw = pd.read_csv(path, dtype=str, keep_default_na=False)
     lookup = _map_columns(raw.columns)
@@ -231,8 +281,12 @@ def load_message(source_name, info):
     return "; ".join(parts)
 
 
-def run(conn, csv_path, run_id, step_no=1):
-    """Extract, transform and load one CSV, logged as one step. Returns the counts."""
+def run(conn, csv_path, run_id, step_no=1, benchmark_csv=None):
+    """Extract, transform and load one CSV, logged as one step. Returns the counts.
+
+    benchmark_csv (optional) is sp500_index.csv: its rows are appended as ^GSPC
+    in the same step, so the benchmark is part of the single staging source.
+    """
     log = StepLog(conn, run_id, step_no, "load_staging")
     rows_read = loaded = rejected = None
     try:
@@ -241,22 +295,34 @@ def run(conn, csv_path, run_id, step_no=1):
         clean, rejects, info = transform(raw)
         rejected = len(rejects)
         loaded = load(conn, clean, rejects, run_id, Path(csv_path).name)
+        benchmark_loaded = 0
+        if benchmark_csv is not None:
+            benchmark_loaded = append_benchmark(conn, run_id, benchmark_csv)
+            loaded += benchmark_loaded
+            rows_read += benchmark_loaded
         conn.commit()
     except Exception as e:
         log.failed(str(e), rows_read, None, rejected)
         raise
-    log.success(rows_read, loaded, rejected, load_message(Path(csv_path).name, info))
+    message = load_message(Path(csv_path).name, info)
+    if benchmark_loaded:
+        message += f"; benchmark {BENCHMARK_TICKER}: {benchmark_loaded:,} index rows (AssetClass Index)"
+    log.success(rows_read, loaded, rejected, message)
     return rows_read, loaded, rejected
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: python etl/load_staging.py data/sp500_stocks.csv")
+    import argparse
+    p = argparse.ArgumentParser(description="Load a daily-price CSV into staging.stg_market_ohlcv.")
+    p.add_argument("csv", type=Path, help="e.g. data/sp500_stocks.csv")
+    p.add_argument("--benchmark", type=Path, default=None,
+                   help="S&P 500 index CSV, e.g. data/sp500_index.csv, appended as ^GSPC")
+    args = p.parse_args()
     conn = connect()
     try:
         ensure_etl_schema(conn)
         run_id = new_run_id(conn)
-        rows_read, loaded, rejected = run(conn, sys.argv[1], run_id)
+        rows_read, loaded, rejected = run(conn, args.csv, run_id, benchmark_csv=args.benchmark)
         with conn.cursor() as cur:
             cur.execute("SELECT message FROM etl.etl_run_log "
                         "WHERE run_id = %s ORDER BY log_id DESC LIMIT 1", (run_id,))
