@@ -204,13 +204,20 @@ def validate_step(conn, run_id, step_no, incremental=False):
 
 
 def market_state(conn):
-    """(watermark DateKey, FactMarketData rows), or (None, 0) if dw is empty or absent."""
+    """(watermark DateKey, FactMarketData rows), or (None, 0) if dw is empty or absent.
+
+    The watermark is the last EQUITY bar. The ^GSPC benchmark is reloaded in
+    full on every run, so its max date is always the file's last day; including
+    it would make the watermark look current even when the stock file gained
+    days (the cut-file demo: stocks stop 2024-11-20, ^GSPC reaches 2024-11-27).
+    """
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('dw.factmarketdata') IS NOT NULL")
         if not cur.fetchone()[0]:
             conn.commit()
             return None, 0
-        cur.execute("SELECT MAX(DateKey), COUNT(*) FROM dw.FactMarketData")
+        cur.execute("SELECT MAX(m.DateKey) FILTER (WHERE i.AssetClass <> 'Index'), COUNT(*) "
+                    "FROM dw.FactMarketData m JOIN dw.DimInstrument i USING (InstrumentKey)")
         watermark, rows = cur.fetchone()
     conn.commit()
     return watermark, rows

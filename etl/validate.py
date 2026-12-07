@@ -167,8 +167,13 @@ def incremental_checks(run_id):
     writes when the run starts."""
     run_id = int(run_id)                 # only ever an integer in the SQL below
     wm = f"(SELECT * FROM etl.load_watermark WHERE run_id = {run_id})"
+    # New bars after the watermark. Only EQUITY bars count as new: the ^GSPC
+    # benchmark is reloaded in full every run, so its rows after the equity
+    # watermark already exist in FactMarketData and ON CONFLICT skips them.
+    # Counting them here would overstate how many rows the load should add.
     new_bars = (f"(SELECT COUNT(*) FROM {STG} s, {wm} w "
-                "WHERE to_char(s.trade_date, 'YYYYMMDD')::int > w.watermark_before)")
+                "WHERE to_char(s.trade_date, 'YYYYMMDD')::int > w.watermark_before "
+                "AND s.ticker <> '^GSPC')")
     return [
         {"id": "8", "kind": GRADED,
          "name": "Incremental: FactMarketData rows = rows before + new staged bars",

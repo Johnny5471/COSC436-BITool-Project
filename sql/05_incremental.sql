@@ -36,14 +36,20 @@ BEGIN
 END $$;
 
 -- The state before this load. Everything below compares against it.
+-- The watermark is the last EQUITY bar, not the last bar overall: the ^GSPC
+-- benchmark is reloaded in full on every run, so its max date is always the
+-- file's last day. Using MAX over everything would make the watermark look
+-- up to date even when the stock file gained days (the cut-file demo:
+-- stocks stop 2024-11-20 but ^GSPC still reaches 2024-11-27).
 CREATE TEMP TABLE inc_watermark ON COMMIT DROP AS
-SELECT MAX(f.DateKey)                                        AS wm_key,
-       to_date(MAX(f.DateKey)::text, 'YYYYMMDD')             AS wm_date,
+SELECT MAX(f.DateKey) FILTER (WHERE i.AssetClass <> 'Index') AS wm_key,
+       to_date(MAX(f.DateKey) FILTER (WHERE i.AssetClass <> 'Index')::text, 'YYYYMMDD') AS wm_date,
        COUNT(*)                                              AS rows_before,
        (SELECT MAX(FullDate) FROM DimDate)                   AS last_day,
        (SELECT COALESCE(MAX(TradingDayNum), 0) FROM DimDate) AS last_trading_num,
        (SELECT COALESCE(MAX(InstrumentKey), 0) FROM DimInstrument) AS last_instrument_key
-FROM FactMarketData f;
+FROM FactMarketData f
+JOIN DimInstrument i ON i.InstrumentKey = f.InstrumentKey;
 
 -- The staged bars after the watermark: the only market rows this load inserts.
 CREATE TEMP TABLE inc_bars ON COMMIT DROP AS
