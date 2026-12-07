@@ -52,7 +52,8 @@ TOTAL_STEPS = 8
 
 BACKTEST_FILES = [  # (file, staging table, columns allowed by the contract)
     ("strategies.csv", "staging.stg_bt_strategies",
-     ["strategy_name", "strategy_type", "description", "parameters", "trader_name", "trader_type"]),
+     ["strategy_name", "strategy_type", "description", "parameters", "trader_name", "trader_type",
+      "initial_capital"]),
     ("trades.csv", "staging.stg_bt_trades",
      ["strategy_name", "symbol", "side", "entry_date", "exit_date",
       "quantity", "entry_price", "exit_price"]),
@@ -108,16 +109,17 @@ def sql_step(conn, run_id, step_no, name, sql_file, before=None):
     return rows
 
 
-def load_staging_step(conn, run_id, step_no, csv_path):
+def load_staging_step(conn, run_id, step_no, csv_path, benchmark_csv=None):
     announce(step_no, "load_staging")
     try:
-        read, loaded, rejected = load_staging.run(conn, csv_path, run_id, step_no=step_no)
+        read, loaded, rejected = load_staging.run(conn, csv_path, run_id, step_no=step_no,
+                                                 benchmark_csv=benchmark_csv)
     except Exception as e:                                   # the step logged itself as FAILED
         raise StepFailed(f"load_staging failed: {e}") from e
     print(f"    read {read:,}, loaded {loaded:,}, rejected {rejected:,}")
 
 
-def load_companies_step(conn, run_id, step_no, csv_path, explicit):
+def load_companies_step(conn, run_id, step_no, csv_path, explicit, benchmark=False):
     """Step 3. Uses etl/load_companies.py when it exists; until then (or when no
     company file is given) leaves an empty staging.stg_company."""
     announce(step_no, "load_companies")
@@ -128,7 +130,8 @@ def load_companies_step(conn, run_id, step_no, csv_path, explicit):
 
     if load_companies is not None:
         try:
-            read, loaded, rejected = load_companies.run(conn, csv_path, run_id, step_no=step_no)
+            read, loaded, rejected = load_companies.run(conn, csv_path, run_id, step_no=step_no,
+                                                       benchmark=benchmark)
         except Exception as e:                               # the step logged itself as FAILED
             raise StepFailed(f"load_companies failed: {e}") from e
         print(f"    read {read:,}, loaded {loaded:,}, rejected {rejected:,}")
@@ -281,6 +284,9 @@ def main():
     p.add_argument("--companies", type=Path, default=None,
                    help="company CSV for sector/industry, e.g. data/sp500_companies.csv "
                         "(default: that file if it exists; otherwise every ticker is 'Unknown')")
+    p.add_argument("--benchmark", type=Path, default=None,
+                   help="S&P 500 index CSV, e.g. data/sp500_index.csv, loaded as ^GSPC "
+                        "(default: that file if it exists; otherwise no benchmark)")
     p.add_argument("--backtest-dir", type=Path, default=ROOT / "data" / "backtest",
                    help="folder with strategies.csv, trades.csv, results.csv (default: data/backtest)")
     p.add_argument("--incremental", action="store_true",
@@ -289,6 +295,7 @@ def main():
     args = p.parse_args()
     mode = "incremental" if args.incremental else "full"
     companies = args.companies or default_if_exists(ROOT / "data" / "sp500_companies.csv")
+    benchmark = args.benchmark or default_if_exists(ROOT / "data" / "sp500_index.csv")
 
     conn = connect()
     ensure_etl_schema(conn)
@@ -302,8 +309,9 @@ def main():
             watermark_step(conn, run_id, 1, watermark, rows_before)
         else:
             sql_step(conn, run_id, 1, "schema_dw", SQL_DIR / "01_schema.sql")
-        load_staging_step(conn, run_id, 2, args.csv)
-        load_companies_step(conn, run_id, 3, companies, explicit=args.companies is not None)
+        load_staging_step(conn, run_id, 2, args.csv, benchmark_csv=benchmark)
+        load_companies_step(conn, run_id, 3, companies, explicit=args.companies is not None,
+                            benchmark=benchmark is not None)
         sql_step(conn, run_id, 4, "staging_backtest", SQL_DIR / "02_staging_backtest.sql")
         copy_backtest(conn, run_id, 5, args.backtest_dir)
         if args.incremental:

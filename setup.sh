@@ -36,25 +36,29 @@ log "Creating the warehouse schema"
 docker compose exec warehouse psql -U dw_admin -d trading_dw \
   -v ON_ERROR_STOP=1 -f /sql/01_schema.sql
 
-# 5. Load the real market data into staging
+# 5. Load the real market data into staging, including the S&P 500 benchmark.
 log "Loading staging market data"
-python etl/load_staging.py data/sp500_stocks.csv
+python etl/load_staging.py data/sp500_stocks.csv --benchmark data/sp500_index.csv
 
-# 6. Generate the simulated backtest data
-log "Generating backtest sample data"
-python etl/make_sample_backtest.py
+# 6. Load the company reference data (sector, industry, exchange, headquarters)
+log "Loading company reference data"
+python etl/load_companies.py data/sp500_companies.csv --benchmark
 
-# 7. Create the empty backtest staging tables
+# 7. Generate the simulated backtest data (full run: every ticker, no trade cap)
+log "Generating backtest data"
+python etl/make_sample_backtest.py --max-trades 0 --all-tickers
+
+# 8. Create the empty backtest staging tables
 log "Creating backtest staging tables"
 docker compose exec warehouse psql -U dw_admin -d trading_dw \
   -v ON_ERROR_STOP=1 -f /sql/02_staging_backtest.sql
 
-# 8. Load the backtest CSVs into staging and then into `dw`
+# 9. Load the backtest CSVs into staging and then into `dw`
 log "Loading backtest data into the warehouse"
 docker compose exec warehouse psql -U dw_admin -d trading_dw \
   -v ON_ERROR_STOP=1 -f /sql/03_load_dw.sql
 
-# 9. Validate everything
+# 10. Validate everything
 log "Validating the load"
 python etl/run_etl.py
 
