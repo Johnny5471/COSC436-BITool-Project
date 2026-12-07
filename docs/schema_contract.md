@@ -94,8 +94,27 @@ Checked by `etl/validate.py` (step 7 of `run_etl.py`) and stored per run in `etl
 | 5 | graded | Instruments without exactly one NULL DailyReturn (only the first bar has none) | 0 |
 | 6 | graded | Duplicate (ticker, date) pairs in staging | 0 |
 | 7 | graded | Reconciliation: `dw.v_strategy_performance` vs `staging.stg_bt_results` (results.csv), per strategy: num_trades exact, total_pnl within 0.01, win_rate / total_return / max_drawdown / sharpe within 0.0001; a strategy missing from either side also counts | 0 mismatches |
+| 8 | graded | Incremental runs only: FactMarketData rows = rows before the run (`etl.load_watermark`) + staged bars after the watermark | equal |
+| 9 | graded | Incremental runs only: duplicate (InstrumentKey, DateKey) rows in FactMarketData | 0 |
 | I1 | info | Source rows with high < low | reported |
 | I2 | info | Source rows with a null open, high or low | reported |
 | I3 | info | Instruments with Sector = 'Unknown' (no company row) | reported |
 
 v2 to v3: the FactPositions check is gone (positions are a view now); the known-source-problem counts (old 2a-2d) became INFO I1-I2; checks 2, 5, 7 and I3 are new.
+
+A full run grades checks 1-7; an incremental run (`run_etl.py --incremental`, J6) grades 1-9.
+
+### Incremental load (J6)
+
+`python etl/run_etl.py --incremental` adds the new days to the existing warehouse instead of
+rebuilding it. Step 1 reads the **watermark** (MAX(DateKey) in FactMarketData) instead of running
+`01`, and step 6 runs `sql/05_incremental.sql` instead of `03`: new calendar days in DimDate
+(TradingDayNum continues, IsMonthEnd recomputed from the watermark's month), new tickers in
+DimInstrument (keys continue after the highest one), only the bars after the watermark in
+FactMarketData (ON CONFLICT DO NOTHING; DailyReturn uses each ticker's last stored bar), trades
+reloaded in full, then `mv_daily_positions` and `mv_monthly_pnl` refreshed. Bars on or before the
+watermark are never changed; corrections to old prices need a full load.
+
+Every run, full or incremental, writes one row to `etl.load_watermark`: `run_id`, `mode`
+(`full` / `incremental`), `watermark_before`, `rows_before`, `watermark_after`, `rows_after`,
+`new_rows`.
